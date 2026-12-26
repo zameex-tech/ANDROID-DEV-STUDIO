@@ -2,13 +2,13 @@
 
 | Field | Value |
 | --- | --- |
-| Status | Proposed architecture |
+| Status | Approved v1 architecture baseline (incorporates §14 implementation decisions) |
 | Scope | Local Android Room/SQLite database, domain write/read model, backup, migrations, tests |
 | Assumption | Greenfield schema (no existing app database in this repository) |
 | Storage | SQLite via AndroidX Room, 64-bit integer minor-unit money |
 | Out of scope | Application source code, UI implementation, cloud sync backend, FX conversion |
 
-This document is the source of truth for the HAALA WALLET persistence layer. It defines entities, invariants, write paths, reporting data, backup/restore, migrations, tests, risks, and open decisions. It does not create or modify application source files.
+This document is the source of truth for the HAALA WALLET persistence layer. It defines entities, invariants, write paths, reporting data, backup/restore, migrations, tests, risks, and resolved v1 decisions (§11 records the historical decision register; §13–§14 contain the approved resolutions). It does not create or modify application source files.
 
 ---
 
@@ -28,14 +28,17 @@ This document is the source of truth for the HAALA WALLET persistence layer. It 
 - Support portable logical backup/restore plus full-fidelity SQLite file backup/restore guidance.
 - Define a forward-only, tested Room migration policy.
 - Define essential unit, integration, property, concurrency, and migration tests.
-- Make remaining product/technical decisions explicit.
+- Record all resolved v1 product/technical decisions explicitly (§13–§14).
 
 ### 1.2 Non-Goals for v1
 
-- No automatic netting between TO BE RECEIVED and TO BE PAID.
+- No automatic netting between TO BE RECEIVED and TO BE PAID. Net balance is derived for display/reporting only.
+- No currency other than LKR in v1.
 - No currency conversion, exchange rates, or cross-currency allocation.
 - No multi-user login or cloud synchronization. The design leaves room for both, but does not implement them.
-- No hard deletion of financial history by default.
+- No hard deletion of financial history by default; destructive person/transaction deletion requires explicit confirmation.
+- No merge restore in v1; restore is replace-only.
+- No automatic cloud backup in v1.
 - No destructive Room fallback in production.
 
 ---
@@ -93,6 +96,15 @@ balance(account) = Σ remaining(O) for obligations on the account
 
 Both sides and all currencies are isolated: no allocation or aggregate may cross accounts, people, sides, or currencies.
 
+Derived net balance (display/reporting only; never stored as a ledger value and never used for allocation, settlement, or mutation validation):
+
+```text
+person net balance (per currency) = closing TO_BE_RECEIVED - closing TO_BE_PAID
+wallet-wide net balance (per currency) = Σ person closing TO_BE_RECEIVED - Σ person closing TO_BE_PAID
+```
+
+Both separate ledger balances and the derived net balance must be shown per person and wallet-wide. The net value never nets away, replaces, or hides the two gross ledgers. Wallet-wide totals include the outstanding balances of archived people. In v1 the only currency is LKR (§13–§14).
+
 ### 2.4 Partial and Split Repayments
 
 - A repayment may be smaller than its obligation: one obligation can have many allocations from different repayments.
@@ -106,9 +118,9 @@ Both sides and all currencies are isolated: no allocation or aggregate may cross
 
 - `effective_date` is a user-facing calendar date stored as `LocalDate.toEpochDay()` (`INTEGER`). It is not an instant and is never converted through a timezone.
 - `recorded_at`, `created_at`, and `updated_at` are UTC epoch milliseconds (`INTEGER`) used for audit and tie-breaking only.
-- Effective dates may precede `recorded_at`. By default, future-dated entries are rejected; a settings flag may allow them later.
+- Effective dates may precede `recorded_at`. Past-dated transactions are allowed, including dates before the account's `opened_on` date or person creation; `opened_on` is metadata and does not restrict `effective_date`. By default, future-dated entries are rejected; a settings flag may allow them later.
 - Accounting semantics are **date-level buckets**: a repayment may allocate to any obligation whose `effective_date <= repayment.effective_date`, including the same day. End-of-day cumulative balance must never be negative.
-- Display/report ordering is deterministic: `(effective_date, recorded_at, id)`.
+- Display/report/validation ordering is deterministic: `(effective_date, same_day_order, recorded_at, id)`, where same-day obligations (`LEND`, `BORROW`) sort before same-day repayments (`RECEIVE_REPAYMENT`, `PAY_REPAYMENT`). This ordering keeps same-day running balances non-negative and avoids misleading negative intermediate balances; within obligations and within repayments the tie-break is `(recorded_at, id)`.
 - Every create, edit, or delete that changes an account's obligations or allocations revalidates the affected account inside the same write transaction. Validation uses checked arithmetic and fails if any historical date would become overpaid.
 - Adding an earlier obligation increases capacity and cannot cause overpayment. Adding an earlier repayment is allowed only if eligible obligations on or before that date have enough unallocated capacity.
 - Moving an obligation's date after an allocated repayment's date is rejected unless the edit also supplies a valid reallocation plan. Moving a repayment's date before an allocated obligation's date is likewise rejected unless reallocated.
@@ -130,11 +142,14 @@ These invariants must hold after every committed operation and after every resto
 7. Every active account has non-negative cumulative balance at every effective date, and at present.
 8. An obligation's remaining amount equals its amount minus its active allocations; it is never negative.
 9. Deleted transactions are excluded from balances, lists, and default reports; audit history is retained.
-10. Every ledger mutation writes at least one audit event in the same database transaction.
+10. Every successful write command writes exactly one aggregate audit event in the same database transaction; the event identifies every affected transaction and allocation ID (§3.7).
 11. Updates increment `version`; a stale version is rejected. Deleted rows cannot be edited.
 12. All monetary arithmetic uses checked 64-bit integer operations; overflow is an error, never a wrap or a float.
 13. Transactions, allocations, audit, and idempotency records are written atomically.
-14. Default reports include only active transactions, in deterministic order, with separate currencies and separate account sides.
+14. Default reports include only active transactions, in deterministic order, with separate currencies and separate account sides, plus clearly labeled derived net balances where required.
+15. Every transaction amount is `<= 9,999,999,999` minor units (Rs 99,999,999.99), and every account's cumulative/outstanding balance at every effective date and at present is `<= 99,999,999,999` minor units (Rs 999,999,999.99).
+16. Only LKR accounts and transactions exist in v1.
+17. An account may be closed only when its derived closing balance is zero.
 
 ---
 
@@ -157,7 +172,7 @@ erDiagram
 Conventions:
 
 - SQLite column types: `TEXT` for identifiers, enum codes, ISO codes, notes, JSON; `INTEGER` for 64-bit minor units, epoch days, epoch milliseconds, booleans (`0`/`1`), versions, and counters.
-- Primary keys are application-generated `TEXT` identifiers (UUID v4, or ULID/UUIDv7 if the team accepts time-ordered IDs). Client-generated IDs make backup/restore and future offline sync deterministic and avoid autoincrement collisions.
+- Primary keys are application-generated UUIDv4 `TEXT` identifiers (canonical lowercase hyphenated form). UUIDv4 is the only ID format in v1; ULID and UUIDv7 are not used. Client-generated IDs make backup/restore deterministic and avoid autoincrement collisions.
 - Enum values are stored as explicit stable strings, never ordinals. Codes are never renamed in place; renaming requires a migration and converter compatibility.
 - `created_at`/`updated_at`/`recorded_at` are UTC epoch milliseconds from an injected `Clock`.
 - `effective_date`/`opened_on`/`as_of_date` are epoch days from an injected date source.
@@ -171,10 +186,10 @@ Stores the supported currency catalog so every account sharing a currency code u
 | Column | Type | Constraints / notes |
 | --- | --- | --- |
 | `code` | TEXT | PK, ISO 4217 uppercase, length 3 |
-| `scale` | INTEGER | NOT NULL, 0..4 (e.g. JPY=0, INR/USD=2, KWD=3) |
+| `scale` | INTEGER | NOT NULL, 0..4 (v1 seeds/accepts only LKR with scale 2; other scales are future catalog capability only) |
 | `name` | TEXT | NOT NULL, display name; not used for calculations |
 
-Seed required currencies at database creation and in migrations. Never reinterpret existing money when a currency's scale changes; that requires an explicit data migration.
+In v1, seed LKR only at database creation and in migrations; every account and every restored backup must use LKR (scale 2). The generic `scale` column is retained for future migrations, but creation/import of any other currency is rejected with `CurrencyNotSupported` in v1. Never reinterpret existing money when a currency's scale changes; that requires an explicit data migration.
 
 ### 3.3 `people`
 
@@ -196,7 +211,7 @@ Indices: `(normalized_name)`, `(is_archived, deleted_at)`, `(deleted_at)`. Names
 Person rules:
 
 - Archiving hides a person from new-entry pickers but preserves history and balances.
-- A person with any transaction/account history cannot be hard-deleted. Soft delete/archive is the normal removal path. Hard delete is allowed only for a person with zero accounts/transactions/report references and is audited.
+- A person with any transaction/account history cannot be hard-deleted. Soft delete/archive is the normal removal path. Hard delete is allowed only for a person with zero accounts/transactions/report references, requires explicit user confirmation, and is audited.
 
 ### 3.4 `accounts`
 
@@ -220,9 +235,10 @@ Constraints and indices:
 Account rules:
 
 - Accounts are created lazily by the service with an atomic "insert if absent, then select" inside a transaction.
-- Balance is derived; there is no editable balance column.
+- `opened_on` is informational and does not bound transaction `effective_date`; past-dated transactions may predate account creation (§2.5).
+- Balance is derived; there is no editable balance column. Balance must never exceed 99,999,999,999 minor units at any effective date or at present.
 - `person_id`, `kind`, and `currency_code` are immutable after creation. Changing them is a delete/recreate operation, which is rejected if the account has transactions.
-- A closed account rejects new transactions. Reopening is an explicit audited update, if supported.
+- Closing is allowed only when the account's derived closing balance is zero; attempting to close an account with an outstanding balance is rejected with `AccountHasOutstandingBalance`. A closed account rejects new transactions. Reopening is an explicit audited update.
 
 ### 3.5 `transactions`
 
@@ -250,6 +266,7 @@ Constraints and indices:
 - Index `(account_id, type, deleted_at)` for obligation/repayment queries.
 - Index `(deleted_at, effective_date)` for global report queries.
 - Pairing rule: `idempotency_key` and `idempotency_hash` are either both NULL or both non-NULL.
+- Service-enforced amount limit: `amount_minor <= 9,999,999,999` (Rs 99,999,999.99), in addition to the positive-amount check.
 
 **Type/account compatibility** is a required invariant. Room table annotations cannot express a cross-table condition, so it must be validated in the repository and, if using triggers, enforced with insert/update triggers that abort when `transactions.type` does not match the account's `kind`. Every path that writes transactions, including restore, must run the same invariant check.
 
@@ -294,9 +311,10 @@ Indices: `(entity_type, entity_id, occurred_at)`, `(occurred_at)`, `(correlation
 
 Rules:
 
-- Audit rows are inserted in the same transaction as the ledger change. A failed operation leaves no audit row.
+- Each successful `LedgerService` write command writes exactly one aggregate audit row in the same database transaction as all its ledger changes. The row's `correlation_id` identifies the command; `before_json` and `after_json` include every affected transaction ID and allocation ID (with before/after fields as applicable), not only the primary entity. A failed operation leaves no audit row.
+- `entity_type`/`entity_id` identify the primary entity of the command; all other affected transaction and allocation IDs are recorded in the aggregate before/after snapshots.
 - Audit is never updated or deleted by normal DAOs. Only an explicit retention/purge migration or maintenance job may remove old audit data, and that must be a documented product decision.
-- Before/after snapshots include transaction fields and, for transaction operations, the complete allocation set so an edit can be reconstructed.
+- Before/after snapshots include transaction fields and, for transaction operations, the complete allocation set (including every allocation ID) so an edit can be reconstructed.
 - Audit contains PII (names/notes); treat backups and logs with the same privacy controls as the main database.
 
 ### 3.8 `wallet_settings`
@@ -316,14 +334,16 @@ Singleton row (`id = 1`) holding wallet-level metadata and defaults.
 | `last_restore_at` | INTEGER | Nullable |
 | `schema_metadata_version` | INTEGER | NOT NULL DEFAULT 1 |
 
+`wallet_settings` stores only wallet identity and ledger-domain configuration. User-interface/app preferences — theme, language, WhatsApp sharing preference, and report preferences — are stored in Android DataStore (§3.10), not in this table, and are included in logical backups (§7.1). `default_currency_code` is seeded/configured to `LKR` in v1.
+
 ### 3.9 `report_exports`
 
-Optional metadata/snapshot for generated PDF reports. This is not the ledger; it makes exports discoverable and optionally reproducible.
+Metadata and immutable snapshot for generated PDF reports. This is not the ledger; it makes every exported PDF discoverable and reproducible via its required `model_json` snapshot.
 
 | Column | Type | Constraints / notes |
 | --- | --- | --- |
 | `id` | TEXT | PK |
-| `report_type` | TEXT | NOT NULL, CHECK IN (`PERSON_STATEMENT`, `ACCOUNT_STATEMENT`, `ALL_PEOPLE_SUMMARY`, `AUDIT_LOG`) |
+| `report_type` | TEXT | NOT NULL, CHECK IN (`PERSON_STATEMENT`, `TO_BE_RECEIVED_REPORT`, `TO_BE_PAID_REPORT`, `ACCOUNT_STATEMENT`, `ALL_PEOPLE_SUMMARY`, `AUDIT_LOG`) |
 | `generated_at` | INTEGER | NOT NULL, UTC epoch millis |
 | `as_of_date` | INTEGER | Nullable, epoch day |
 | `from_date` | INTEGER | Nullable, epoch day |
@@ -331,14 +351,25 @@ Optional metadata/snapshot for generated PDF reports. This is not the ledger; it
 | `account_id` | TEXT | Nullable, FK → `accounts(id)` ON DELETE SET NULL |
 | `currency_code` | TEXT | Nullable, FK → `currencies(code)` ON DELETE RESTRICT |
 | `parameters_json` | TEXT | NOT NULL |
-| `model_json` | TEXT | Nullable; immutable report data snapshot if exact reproduction is required |
+| `model_json` | TEXT | NOT NULL; immutable canonical JSON report-data snapshot for exact reproduction |
 | `file_uri` | TEXT | Nullable; app-private or SAF URI for the PDF |
 | `file_sha256` | TEXT | Nullable; hash of the generated PDF bytes |
 | `model_schema_version` | INTEGER | NOT NULL DEFAULT 1 |
 
 Indices: `(report_type, generated_at)`, `(person_id, generated_at)`, `(account_id, generated_at)`.
 
-Whether `model_json` is always populated, only on request, or never populated is an open decision (see §11). Storing the PDF binary in SQLite is not recommended; store the file outside the database and keep a URI/hash here.
+Every exported PDF must have an immutable `model_json` snapshot containing the complete report model needed to reproduce it; the snapshot is written with the `report_exports` row and is never updated after creation. The `model_schema_version` versions that JSON shape. Storing the PDF binary in SQLite is not recommended; store the file outside the database and keep a URI/hash here.
+
+### 3.10 App Preferences (Android DataStore)
+
+Non-ledger preferences are stored in Android DataStore outside Room:
+
+- theme;
+- language (default: Simple English);
+- WhatsApp sharing preference (default: OFF);
+- report preferences (default report options such as date/filter/display preferences, excluding generated report snapshots which belong in `report_exports`).
+
+These values never participate in ledger invariants or money calculations. They are included in every logical backup as `appSettings` (§7.1) and restored with wallet data; defaults are used if DataStore is absent, with a backup/restore warning when settings are missing.
 
 ---
 
@@ -349,7 +380,11 @@ Whether `model_json` is always populated, only on request, or never populated is
 - All money is stored as `INTEGER` minor units mapped to Kotlin `Long` (SQLite signed 64-bit integer). Never store money as `REAL`, `Float`, `Double`, formatted text, or decimal string in the database.
 - A transaction inherits its currency and scale from its account; no transaction can be stored with a different scale. The scale is read from `currencies.scale`.
 - Amounts on transactions and allocations are strictly positive; direction is encoded by transaction type. `Long.MIN_VALUE` is never a valid money value.
-- SQLite's signed 64-bit range is approximately ±9.22 × 10^18 minor units. The practical maximum transaction size is a product limit to be set (see §11) to preserve headroom for aggregate calculations.
+- SQLite's signed 64-bit range is approximately ±9.22 × 10^18 minor units, but v1 enforces much lower business limits (LKR scale 2):
+  - **Supported currency:** LKR only.
+  - **Maximum single transaction:** Rs 99,999,999.99 = `9,999,999,999` minor units.
+  - **Maximum outstanding/cumulative balance per account:** Rs 999,999,999.99 = `99,999,999,999` minor units (at every effective date and at present).
+  - Limits are enforced with checked arithmetic on create, edit, and restore; values above a limit are rejected with a domain error (`TransactionLimitExceeded` or `BalanceLimitExceeded`), never clamped or wrapped. This also preserves ample headroom for aggregate calculations.
 
 ### 4.2 Domain Value Type
 
@@ -372,7 +407,7 @@ Use a small domain type (for example a `@JvmInline value class MinorUnits(val va
 
 ### 4.5 Overflow Policy
 
-If any sum would overflow 64-bit minor units, reject the operation with `AmountOverflow` and leave the database unchanged. Do not clamp, wrap, or switch to floating point. Tests must exercise `Long.MAX_VALUE` boundaries, multiple large transactions whose sum overflows, and negative/abs edge cases.
+If any sum would overflow 64-bit minor units, or would exceed the v1 transaction/account balance limits in §4.1, reject the operation with `AmountOverflow`/`TransactionLimitExceeded`/`BalanceLimitExceeded` and leave the database unchanged. Do not clamp, wrap, or switch to floating point. Tests must exercise `Long.MAX_VALUE` boundaries, multiple large transactions whose sum overflows, the v1 LKR limits exactly (at-limit accepted, limit+1 rejected), and negative/abs edge cases.
 
 ---
 
@@ -403,23 +438,25 @@ SQLite (WAL, foreign keys, constraints)
 
 | Command | Purpose | Atomic writes |
 | --- | --- | --- |
-| `CreatePerson` / `UpdatePerson` / `ArchivePerson` / `DeleteEmptyPerson` | Person lifecycle | Person row + audit |
+| `CreatePerson` / `UpdatePerson` / `ArchivePerson` / `DeleteEmptyPerson` | Person lifecycle (deletion requires explicit confirmation) | Person row + audit |
 | `RecordTransaction` | Create `LEND`, `RECEIVE_REPAYMENT`, `BORROW`, or `PAY_REPAYMENT`, optionally supplying allocations | Account ensure + transaction + allocations + validation + audit |
 | `EditTransaction` | Change amount, effective date, note, and/or allocation plan | Version check + update + allocation replacement + full revalidation + audit |
-| `DeleteTransaction` | Soft-delete repayment (and allocations) or obligation (with optional reallocation plan) | Version check + soft delete + allocation changes + revalidation + audit |
-| `CloseAccount` / `ReopenAccount` | Operational account state | Account update + audit |
-| `RestoreBackup` | Replace all wallet data from validated backup | Delete in reverse dependency order + insert parents-first + validate + audit |
+| `DeleteTransaction` | Soft-delete repayment (and allocations) or obligation (with optional reallocation plan); explicit confirmation required | Version check + soft delete + allocation changes + revalidation + audit |
+| `CloseAccount` / `ReopenAccount` | Operational account state; `CloseAccount` requires zero derived balance | Account update + audit |
+| `RestoreBackup` | Replace all wallet data from validated encrypted backup (replace-only in v1) | Automatic safety backup + delete in reverse dependency order + insert parents-first + validate + audit |
+
+Destructive commands (`DeleteTransaction`, person deletion) require an explicit confirmation from the user before execution; the service rejects a command without that confirmation with `ConfirmationRequired`.
 
 ### 5.3 Create Transaction Flow
 
 Inside one `withTransaction`:
 
-1. Validate command shape: non-blank person, valid type, positive amount, currency/scale, valid date (future date rejected unless `allow_future_dated`), note normalization, idempotency key/hash if present.
+1. Validate command shape: non-blank person, valid type, positive amount within the single-transaction limit, LKR currency with scale 2, valid date (future date rejected unless `allow_future_dated`; past dates allowed even before account creation), note normalization, idempotency key/hash if present.
 2. Resolve person (must not be deleted; archived/closed-account rules apply) and ensure the account for `(person, kind implied by type, currency)` exists. Create it atomically if missing.
 3. Insert the transaction row. For a repayment, allocations must be supplied or generated by the deterministic auto-allocator; for an obligation, no allocations are allowed.
-4. Validate the allocation plan and run `validateAccount(accountId)` over the active graph.
+4. Validate the allocation plan and run `validateAccount(accountId)` over the active graph, including account balance limit checks.
 5. Insert/replace allocation rows for a repayment.
-6. Insert audit event with before/after snapshot and correlation ID.
+6. Insert the single aggregate audit event with before/after snapshots including every affected transaction and allocation ID and the command correlation ID.
 7. Commit. Any exception rolls back all rows.
 
 Idempotency handling:
@@ -435,14 +472,14 @@ Idempotency handling:
 
 Validation runs inside the write transaction after changes to obligations/allocations or attributes that affect date/amount, and as a read-only audit check before commit. It can be implemented as a deterministic replay over the affected account:
 
-1. Load all active transactions for the account ordered by `(effective_date, recorded_at, id)`.
+1. Load all active transactions for the account ordered deterministically by `(effective_date, same_day_order, recorded_at, id)`, with obligations before repayments on the same date.
 2. Load all allocations whose repayment and obligation belong to the account (active transactions only). Reject any allocation referencing a missing or deleted transaction.
-3. Verify every transaction type matches the account kind. Verify every allocation type pair (`RECEIVE_REPAYMENT→LEND`, `PAY_REPAYMENT→BORROW`), same account, and `obligation.effective_date <= repayment.effective_date`.
+3. Verify every transaction type matches the account kind, currency is LKR, and every amount is within the single-transaction limit. Verify every allocation type pair (`RECEIVE_REPAYMENT→LEND`, `PAY_REPAYMENT→BORROW`), same account, and `obligation.effective_date <= repayment.effective_date`.
 4. Fold obligations and allocations with checked arithmetic:
    - `allocated[obligation] = Σ allocation.amount`, never exceeding `obligation.amount`;
    - `allocated[repayment] = Σ allocation.amount`, exactly equal to `repayment.amount`, and at least one allocation;
    - remaining per obligation `= amount - allocated >= 0`.
-5. Track per-account and per-date cumulative balance using checked arithmetic; ensure balance never becomes negative at the end of any effective date. The allocation rules above mathematically imply non-negative cumulative balance, but the replay asserts it explicitly as defense in depth.
+5. Track per-account and per-date cumulative balance using checked arithmetic; ensure balance never becomes negative at the end of any effective date and never exceeds 99,999,999,999 minor units. The allocation rules above mathematically imply non-negative cumulative balance, but the replay asserts it explicitly as defense in depth.
 6. Return a structured validation error on the first violation, or success. Never partially compensate with negative amounts.
 
 For performance, the common case may first run indexed constraint queries (sum allocations per obligation, sum allocations per repayment, offending date join), followed by replay. For personal-finance scale, replaying one account is small and simpler to prove correct. Benchmark the chosen strategy (§9) and revisit if accounts grow very large.
@@ -454,7 +491,7 @@ Editable fields and rules:
 | Entity | Editable fields | Rules |
 | --- | --- | --- |
 | Person | `name`, `phone`, `note`, `is_archived` | Normalize name; archive preserves history; no balance impact |
-| Account | `closed_at` (close/reopen) | Structural fields immutable; close blocks new transactions |
+| Account | `closed_at` (close/reopen) | Structural fields immutable; close requires derived balance = 0; close blocks new transactions; an account with outstanding balance cannot be closed |
 | Obligation (`LEND`/`BORROW`) | `amount_minor`, `effective_date`, `note` | New amount ≥ sum of allocations; new date ≤ effective date of every allocation's repayment; otherwise supply a valid allocation plan. Existing allocations are retained when valid. |
 | Repayment (`RECEIVE_REPAYMENT`/`PAY_REPAYMENT`) | `amount_minor`, `effective_date`, `note`, allocation plan | New allocation sum must equal new amount; all allocations must satisfy date/capacity rules; if existing plan becomes invalid, explicit reallocation plan is required. |
 | Any transaction | `type`, `account_id` (person/kind/currency) | Immutable in v1. To change type or account, delete and recreate with audit; this avoids ambiguous conversion between obligation and repayment. |
@@ -466,11 +503,11 @@ Edit flow:
 3. For a repayment, replace the allocation set atomically if an allocation plan is provided or existing allocations are invalid; for an obligation, delete/reject any attempt to add allocations.
 4. Run `validateAccount(accountId)` for both old and new account if account could change (it cannot in v1, so one account suffices).
 5. Update row with `WHERE id = :id AND version = :expectedVersion AND deleted_at IS NULL`, increment version; if affected rows != 1, rollback and return `VersionConflict` or `NotFound`.
-6. Write audit with complete before/after state (including allocations) and commit.
+6. Write the single aggregate audit event with complete before/after state (including every affected transaction and allocation ID) and commit.
 
 ### 5.6 Deletion Semantics
 
-Deletion is soft delete by default (`deleted_at`, `deleted_reason`, `updated_at`, version increment) plus an audit event. No financial row is physically removed by normal operations.
+Deletion is soft delete by default (`deleted_at`, `deleted_reason`, `updated_at`, version increment) plus an aggregate audit event. No financial row is physically removed by normal operations. Every delete command for a person or transaction requires explicit user confirmation before execution; without confirmation the service rejects it with `ConfirmationRequired`.
 
 - **Delete repayment**: in one transaction, mark the repayment deleted, delete its allocation rows, validate the account (removing a repayment only increases capacity, so it should pass unless data was already corrupt), and write audit. Obligations' remaining amounts increase accordingly.
 - **Delete obligation with no allocations**: mark deleted, validate account, audit. Capacity decreases by the unused obligation amount; the balance remains non-negative if all repayments are allocated to other obligations.
@@ -480,7 +517,7 @@ Deletion is soft delete by default (`deleted_at`, `deleted_reason`, `updated_at`
 
 ### 5.7 Backdated Mutation Checks
 
-- On create/update, check `effective_date <= today` unless `allow_future_dated = 1`. Use the injected date provider; never rely on device wall-clock inside low-level SQL.
+- On create/update, check `effective_date <= today` unless `allow_future_dated = 1`. Use the injected date provider; never rely on device wall-clock inside low-level SQL. Any past date is permitted, including dates before account creation/person creation.
 - After any mutation touching an account, call `validateAccount` regardless of whether the date is past or present. This catches edits/backdates that invalidate historical allocations.
 - Repayment allocation eligibility: an obligation is eligible only when it is active, on the same account, has remaining capacity, and `obligation.effective_date <= repayment.effective_date`.
 - If an obligation date is moved later than an allocated repayment, reject unless the caller provides a new allocation plan that remaps the repayment to other eligible obligations.
@@ -500,17 +537,19 @@ Deletion is soft delete by default (`deleted_at`, `deleted_reason`, `updated_at`
 
 ```text
 DomainError
-├── ValidationError(InvalidAmount | InvalidDate | FutureDateNotAllowed | InvalidInput)
+├── ValidationError(InvalidAmount | InvalidDate | FutureDateNotAllowed | InvalidInput | ConfirmationRequired)
+├── CurrencyNotSupported
+├── TransactionLimitExceeded / BalanceLimitExceeded
 ├── AmountOverflow
 ├── CurrencyMismatch / CurrencyScaleMismatch
 ├── NotFound (Person | Account | Transaction)
-├── AlreadyDeleted / ArchivedPerson / ClosedAccount
+├── AlreadyDeleted / ArchivedPerson / ClosedAccount / AccountHasOutstandingBalance
 ├── Overpayment(accountId, effectiveDate, requested, available)
 ├── AllocationError(SumMismatch | TypeMismatch | AccountMismatch | DateInvalid | ExceedsObligation | MissingAllocation)
 ├── ObligationHasAllocations
 ├── VersionConflict
 ├── IdempotencyConflict
-└── BackupError(Format | Checksum | SchemaVersion | ReferentialIntegrity | InvariantViolation)
+└── BackupError(Format | Checksum | SchemaVersion | ReferentialIntegrity | InvariantViolation | Authentication | UnsupportedRestoreMode)
 ```
 
 All errors are non-destructive: the caller receives a reason and the database remains unchanged.
@@ -525,8 +564,8 @@ All errors are non-destructive: the caller receives a reason and the database re
 - Balances and remaining amounts are computed from active transactions and allocations; no cached balance is authoritative.
 - All report data is built inside one short read transaction/snapshot so the header, lines, allocations, and totals are mutually consistent even if a write occurs during PDF rendering.
 - Use checked arithmetic when folding report lines and computing opening/closing balances. SQL may pre-filter/order rows, but Kotlin performs the final folds so overflow maps to `AmountOverflow`.
-- Reports never sum across currencies or across the two account sides. Show each currency/side separately.
-- Ordering is always deterministic: `(effective_date, recorded_at, id)` for statement lines; `(normalized_name, id)` for people lists.
+- Reports never sum across currencies. They show the two account sides separately and may also show the clearly labeled derived net balance (`TO_BE_RECEIVED - TO_BE_PAID`) per currency; net balance never replaces or hides separate gross ledger sections. Wallet-wide totals include archived people's outstanding balances.
+- Ordering is always deterministic: `(effective_date, same_day_order, recorded_at, id)` for statement lines, where same-day obligations sort before same-day repayments; `(normalized_name, id)` for people lists.
 
 ### 6.2 Report Data Structures
 
@@ -540,9 +579,9 @@ ReportEnvelope
 
 PersonSummary
   personId, displayName, isArchived
-  receivable: List<CurrencyBalance>   // TO_BE_RECEIVED
-  payable:    List<CurrencyBalance>   // TO_BE_PAID
-  // never add receivable and payable across currencies; no implicit netting
+  receivable: List<CurrencyBalance>   // TO_BE_RECEIVED (gross, always shown)
+  payable:    List<CurrencyBalance>   // TO_BE_PAID (gross, always shown)
+  derivedNetBalance: List<CurrencyBalance> // display/report only = receivable - payable per currency; never replaces gross ledgers
 
 CurrencyBalance
   currencyCode, scale, balanceMinor
@@ -568,8 +607,15 @@ AllocationLine
   obligationTransactionId, obligationEffectiveDate, obligationAmountMinor,
   allocatedMinor, obligationRemainingAfterMinor
 
+WalletCurrencyTotals
+  currencyCode, scale
+  totalReceivableMinor   // includes archived people
+  totalPayableMinor      // includes archived people
+  derivedNetBalanceMinor // display/report only = totalReceivableMinor - totalPayableMinor
+
 AllPeopleSummary
-  asOfDate, rows: List<PersonSummary>
+  asOfDate, rows: List<PersonSummary>, walletTotals: List<WalletCurrencyTotals>
+  // walletTotals include outstanding balances of archived people
 ```
 
 All monetary fields are `Long` minor units plus currency code/scale. PDF code must never receive pre-formatted ambiguous strings or floating-point values for calculation.
@@ -578,16 +624,18 @@ All monetary fields are `Long` minor units plus currency code/scale. PDF code mu
 
 | Report | Data needed | Default filters/order |
 | --- | --- | --- |
-| Person statement | Person, both accounts, all active transactions for person/account(s), allocations for repayments, obligations summary | `effective_date <= asOfDate` (and optional `fromDate..asOfDate`), ordered by `(effective_date, recorded_at, id)`; separate receivable/payable sections |
+| Person statement | Person, both accounts, all active transactions for person/account(s), allocations for repayments, obligations summary, derived net by currency | `effective_date <= asOfDate` (and optional `fromDate..asOfDate`), deterministic ordering with same-day obligations before repayments; separate receivable/payable sections plus clearly labeled derived net |
 | Account statement | One account's active transactions, allocations, running balance | Same ordering; opening = balance of active transactions before `fromDate`; closing = as-of balance |
-| All-people summary | Active/archived people with nonzero balances (or optionally all people), grouped by currency and side | Deterministic name order; multi-currency sections |
+| To Be Received report | All `TO_BE_RECEIVED` accounts/transactions and per-person + wallet-wide gross receivable plus derived net disclosure as specified | Deterministic name/date order; excludes `TO_BE_PAID` lines from gross receivable totals |
+| To Be Paid report | All `TO_BE_PAID` accounts/transactions and per-person + wallet-wide gross payable plus derived net disclosure as specified | Deterministic name/date order; excludes `TO_BE_RECEIVED` lines from gross payable totals |
+| All-people summary | Active/archived people with nonzero balances (or optionally all people), grouped by currency and side; wallet totals include archived people's outstanding balances; derived net by currency | Deterministic name order; separate gross ledgers and derived net; v1 LKR only |
 | Audit/voided report | `audit_log` plus optionally soft-deleted/voided transactions | Explicit `includeDeleted = true`; clearly marked; not the default financial statement |
 
 As-of rules:
 
 - `asOfDate` is inclusive. `openingBalance` for a `fromDate` is the checked sum of active transactions with `effective_date < fromDate`.
 - Running balance starts at opening, applies each line's signed effect, and must equal the direct as-of balance at the end.
-- Deleted transactions are excluded even if they existed on the as-of date, because deletion is a current-state soft delete. If bit-for-bit historical reproduction of a previously issued PDF is required, use `report_exports.model_json` or the saved PDF/hash; see §11.
+- Deleted transactions are excluded even if they existed on the as-of date, because deletion is a current-state soft delete. Every exported PDF stores an immutable `report_exports.model_json` snapshot, so a previously issued PDF can be reproduced from its snapshot or saved PDF/hash.
 - A person's archived/deleted state is shown, but financial history remains available for statements. If a person was renamed, current name is used unless the export snapshot stores the historical name.
 
 ### 6.4 PDF Rendering Rules
@@ -598,18 +646,19 @@ As-of rules:
 - Include report title, person/account identification, `asOfDate`, optional `fromDate`, currency code/scale, generated timestamp, page numbers, and a legend for the four types.
 - Include allocation details for repayments (which obligations were repaid and remaining amounts) when the selected report template requests reconciliation detail.
 - Escape/encode Unicode names and notes with a font that supports them; wrap long notes safely. Handle very long statements with pagination/streaming.
-- Persist `report_exports` metadata and file hash/URI after successful file creation in a short transaction; if persisted snapshot mode is enabled, store `model_json` atomically. PDF rendering itself stays outside the database transaction.
+- Persist `report_exports` metadata, file hash/URI, and the immutable `model_json` snapshot for every exported PDF in a short transaction after successful file creation; the snapshot is never updated. PDF rendering itself stays outside the database transaction.
+- v1 report types include individual person statements, separate To Be Received and To Be Paid reports, and an all-people summary (plus account statement and audit report where needed).
 - Zero-balance people: include only if the report requests "all people"; default summary may omit zero-balance people to reduce PDF size (product decision, §11).
 
 ---
 
 ## 7. Backup and Restore
 
-There are two complementary backup mechanisms. The **logical JSON backup** is the primary user-facing export/restore format because it is portable, inspectable, versioned, and can validate domain invariants before touching live data. The **SQLite file snapshot** is a full-fidelity device/debug backup for exact schema/data replication and is restored by file replacement.
+There are two complementary backup mechanisms. The **logical JSON backup** is the primary user-facing export/restore format because it is portable, versioned, validated before touching live data, encrypted with a user passphrase, and replace-only in v1. The **SQLite file snapshot** is an internal full-fidelity device/debug backup for exact schema/data replication and is restored by file replacement.
 
 ### 7.1 Logical Backup Format
 
-Use a UTF-8 JSON document (optionally compressed/encrypted at the container level). Header fields:
+Use a UTF-8 JSON document (optionally compressed inside an encrypted container). The export container is encrypted with a key derived from a user passphrase; plaintext backups are never written or left behind. Header fields:
 
 ```json
 {
@@ -619,7 +668,7 @@ Use a UTF-8 JSON document (optionally compressed/encrypted at the container leve
   "appVersion": "x.y.z",
   "exportedAt": "2026-12-26T10:15:30Z",
   "walletId": "…",
-  "defaultCurrencyCode": "INR",
+  "defaultCurrencyCode": "LKR",
   "counts": {
     "people": 0,
     "accounts": 0,
@@ -628,7 +677,8 @@ Use a UTF-8 JSON document (optionally compressed/encrypted at the container leve
     "auditLog": 0,
     "reportExports": 0,
     "currencies": 0,
-    "walletSettings": 1
+    "walletSettings": 1,
+    "appSettings": 1
   },
   "payload": {
     "currencies": [],
@@ -638,7 +688,8 @@ Use a UTF-8 JSON document (optionally compressed/encrypted at the container leve
     "repaymentAllocations": [],
     "auditLog": [],
     "reportExports": [],
-    "walletSettings": {}
+    "walletSettings": {},
+    "appSettings": {}
   },
   "payloadSha256": "hex-sha256-over-canonical-payload"
 }
@@ -647,61 +698,66 @@ Use a UTF-8 JSON document (optionally compressed/encrypted at the container leve
 Format rules:
 
 - Amounts are encoded as **decimal strings** in JSON (for example `"amountMinor": "123456"`) or another explicitly documented exact-integer representation, to avoid JavaScript/other parser precision limits. Parsing must use strict integer parsing and checked range validation.
-- Dates use ISO `YYYY-MM-DD` or epoch day with an explicit documented convention; timestamps use ISO-8601 UTC or epoch milliseconds consistently. Pick one representation per field and version it in `formatVersion`.
-- IDs are preserved exactly as stored. Include soft-deleted rows/tombstones and all audit rows by default so restore is complete; for a "compact" export option, document exactly what is omitted and whether it is restorable.
-- `payloadSha256` covers a canonical serialization of `payload` (stable key order, UTF-8, no insignificant whitespace). The checksum detects accidental corruption; encryption/authentication is required for tamper resistance and confidentiality.
-- Include `walletSettings` and `currencies` needed by accounts. Report PDFs themselves are not embedded; metadata/URIs/hashes and optional model snapshots are included, and missing external PDF files are reported after restore.
+- Dates use ISO `YYYY-MM-DD`; timestamps use ISO-8601 UTC with `Z` (for example `2026-12-26T10:15:30Z`). Epoch day and epoch milliseconds are internal database representations and are never used in backup JSON. This convention is fixed for `formatVersion` 1.
+- IDs are preserved exactly as stored (UUIDv4). Include soft-deleted rows/tombstones and all audit rows by default so restore is complete; for a "compact" export option, document exactly what is omitted and whether it is restorable.
+- `payloadSha256` is the SHA-256 of the canonical JSON serialization of `payload` (stable key order, UTF-8, no insignificant whitespace). The checksum detects accidental corruption; encryption/authentication is mandatory for tamper resistance and confidentiality.
+- `walletId` in the header must match `walletSettings.wallet_id` and is preserved exactly during restore; restore never generates a replacement wallet ID.
+- Include `currencies` (LKR only in v1), `walletSettings`, and `appSettings` (Android DataStore values: theme, language, WhatsApp preference, and report preferences). Report PDFs themselves are not embedded; metadata/URIs/hashes and the immutable `model_json` snapshots are included, and missing external PDF files are reported after restore.
 - `counts` are verified against parsed payload; a mismatch is a checksum/format error.
 
 ### 7.2 Export Procedure
 
 1. Open one read transaction/snapshot (Room transaction or consistent SQLite snapshot) so all tables are read at the same point in time even if writes occur concurrently.
-2. Stream/query all tables in deterministic order (currencies, people, accounts, transactions, allocations, audit, report exports, settings).
-3. Serialize with exact integer/date conversion; compute the payload hash over canonical payload.
-4. Write to a temporary file in app-private storage, fsync/close, then atomically rename or copy to the user-selected destination (SAF/app-private). Do not mark backup successful until the write completes.
-5. Optionally update `wallet_settings.last_backup_at` and write a `BACKUP_EXPORT` audit event in a separate short transaction. Export itself never mutates ledger data.
+2. Stream/query all tables in deterministic order (currencies, people, accounts, transactions, allocations, audit, report exports, wallet settings, app settings from DataStore).
+3. Serialize with the documented ISO date / UTC timestamp / exact integer conversions; compute the SHA-256 over canonical JSON of the payload.
+4. Encrypt the export with a key derived from the user's passphrase (§7.5), then write to a temporary file in app-private storage, fsync/close, and atomically rename or copy to the user-selected destination (SAF/app-private). Do not mark backup successful until the encrypted write completes.
+5. Optionally update `wallet_settings.last_backup_at` and write a single aggregate `BACKUP_EXPORT` audit event in a separate short transaction (including affected setting/report IDs if relevant). Export itself never mutates ledger data.
 
 For large wallets, use a streaming JSON writer rather than building one huge string/object in memory. If data size can be very large, stage to a temporary file/on-disk SQLite database and validate before finalizing.
 
 ### 7.3 Restore Procedure and Validation
 
-Restore is **all-or-nothing**. Validation happens before any live-table mutation, and all live writes happen in one Room transaction.
+Restore is **replace-only in v1** (no merge mode) and **all-or-nothing**. Validation happens before any live-table mutation; before changing live data, the app automatically creates a safety backup of the current wallet; all live writes then happen in one coordinated transaction.
+
+Pre-restore safety backup gate — automatic safety backup (executed after Phase 1 validation, immediately before Phase 2 live mutation):
+
+1. Complete Phase 1 validation/authentication first.
+2. Before touching live tables, automatically create an encrypted safety backup of the current live wallet (including DataStore app settings) using the same versioned logical backup format. If the safety backup cannot be written/verified, abort the restore without changing live data. Record its location and outcome so the user can recover the prior state.
 
 Phase 1 — parse and validate (no live writes):
 
-1. Check file magic/format name and `formatVersion`. Reject unsupported newer format versions; migrate supported older backup formats through an explicit backup upgrader (separate from Room schema migration).
-2. Check size limits and JSON structure; reject duplicate keys/IDs where required; verify `counts`; compute and compare `payloadSha256` using constant-time comparison if relevant to integrity.
-3. Parse currency codes/scales; parse all money strings strictly as positive minor units; parse dates/timestamps; validate enum codes.
-4. Validate referential integrity in memory: accounts → people/currencies; transactions → accounts; allocations → transactions; report exports → optional people/accounts/currencies; settings → currency.
+1. Check file magic/format name and `formatVersion`. Reject unsupported newer format versions; migrate supported older backup formats through an explicit backup upgrader (separate from Room schema migration). Decrypt using the user passphrase; reject wrong passphrase/authentication failure cleanly.
+2. Check size limits and JSON structure; reject duplicate keys/IDs where required; verify `counts`; verify `payloadSha256` over canonical JSON with constant-time comparison if relevant to integrity.
+3. Parse currency codes/scales (must be LKR scale 2 in v1); parse all money strings strictly as positive minor units; parse ISO dates and UTC timestamps; validate enum codes and v1 limits (transaction/balance).
+4. Validate referential integrity in memory: accounts → people/currencies; transactions → accounts; allocations → transactions; report exports → optional people/accounts/currencies; wallet settings → currency; header `walletId` equals `walletSettings.wallet_id`; `appSettings` shape is valid.
 5. Validate uniqueness: person/account keys, transaction IDs, account `(person, kind, currency)`, allocation composite keys, idempotency keys/hashes.
 6. Rebuild the active ledger graph and run `LedgerInvariants` validation on every account using checked arithmetic, including:
    - each repayment is fully allocated and each allocation is valid;
    - no allocation references a soft-deleted transaction;
    - obligation remaining non-negative;
-   - cumulative per-date balances non-negative;
+   - cumulative per-date balances non-negative and within the account balance limit;
    - no cross-account/type/currency allocations;
-   - all money values positive and within range.
-7. Validate wallet settings/default currency and report export references. Reject a backup whose `roomSchemaVersion` is newer than the app's supported schema. Older schema versions may be transformed by the backup upgrader into the current backup model before validation.
+   - all money values positive, within single-transaction limit, and all amounts/bounds checked.
+7. Validate wallet settings/default currency (`LKR`), app settings, and report export references (including every exported PDF having immutable `model_json`). Reject a backup whose `roomSchemaVersion` is newer than the app's supported schema. Older schema versions may be transformed by the backup upgrader into the current backup model before validation.
 
-Phase 2 — apply (single transaction):
+Phase 2 — apply (single coordinated transaction):
 
-1. Open `database.withTransaction { … }`.
-2. For `REPLACE_ALL` (default restore):
+1. Open `database.withTransaction { … }` and prepare the coordinated DataStore settings replacement.
+2. `REPLACE_ALL` is the only restore mode in v1:
    - Delete live rows in reverse dependency order: `report_exports` → `repayment_allocations` → `transactions` → `accounts` → `people` → `wallet_settings` → unused currencies (or all currencies then reinsert seed/backup currencies). Respect FKs; no destructive cascade assumptions.
    - Insert in forward order: currencies → people → accounts → transactions → repayment_allocations → report_exports → wallet_settings. Use `ABORT` on conflict; never `REPLACE`/`IGNORE` during restore.
+   - Preserve `wallet_id` exactly from the backup; never generate a new wallet ID.
+   - Apply the validated `appSettings` (theme, language, WhatsApp preference, report preferences) as part of the same logical restore.
    - Use batched inserts for performance but keep the entire operation in one transaction.
-3. For `MERGE_REJECT_CONFLICTS` (optional mode):
-   - Insert rows missing from live DB; if an ID exists, require canonical content equality or return a conflict; reject any unique-key collision (account natural key, idempotency key) rather than silently remapping or overwriting.
-   - Revalidate affected accounts and full invariants after merging.
-4. Run post-insert invariant SQL checks (`PRAGMA foreign_key_check`, orphan checks, sum checks) and domain validation inside the transaction.
-5. Insert a `RESTORE` audit event with backup metadata (file hash, format/schema version, counts, source) inside the same transaction; update `wallet_settings.last_restore_at` and `wallet_id` as appropriate. Decide whether to preserve backup audit plus this event (recommended).
-6. Commit. If any step fails, rollback; the existing live database remains unchanged and usable.
+3. Run post-insert invariant SQL checks (`PRAGMA foreign_key_check`, orphan checks, sum checks) and domain validation inside the transaction.
+4. Insert a single aggregate `RESTORE` audit event with backup metadata (file hash, format/schema version, counts, source, and affected rows/IDs) inside the same transaction; update `wallet_settings.last_restore_at`. Preserve the backup's audit log plus this event.
+5. Commit both Room and DataStore changes as one logical atomic restore. If either fails, rollback Room and restore the previous DataStore snapshot so neither takes effect. Because DataStore is outside Room's SQLite transaction, use a crash-safe restore journal/pending marker so an interrupted restore completes or reverts on next startup; never leave live ledger and settings half-restored.
 
 Additional restore rules:
 
 - Restore must not import `room_master_table` or Room identity hash from the backup; the database schema is managed by Room migrations, not by the backup payload.
 - Preserve soft-deleted tombstones from the backup; a restored "deleted" transaction must not have active allocations (validated in Phase 1).
-- Idempotency keys from the backup may collide with existing ids only in merge mode; replace mode replaces them cleanly.
+- Idempotency keys are restored as-is; replace mode clears live data first so collisions with existing wallet rows cannot occur. Merge restore is not supported and must be rejected with `BackupError.UnsupportedRestoreMode`.
 - Restore with newer app/schema/format: refuse with a clear error; do not downgrade or silently drop fields.
 - On very large backups, avoid holding large parsed object graphs and then writing twice if memory is constrained; consider a disposable staging SQLite file for Phase 1 validation, then import from staging in one transaction. For expected personal-finance sizes, in-memory validation is simpler and deterministic.
 
@@ -711,12 +767,12 @@ For exact device migration/debugging:
 
 - **Export**: create a consistent SQLite snapshot using `VACUUM INTO` where supported by the device SQLite version, or close all Room connections after a WAL checkpoint and copy the `.db` file (and ensure `-wal`/`-shm` are handled). Never copy only the main DB file while WAL has uncheckpointed writes. Record schema/user version, app version, and hash in a sidecar manifest.
 - **Restore**: verify the file is a valid SQLite database for this app (`PRAGMA integrity_check`, expected application identity/tables, supported schema version). Close the Room database, keep a safety copy of the current DB, atomically replace the database file (remove stale `-wal`/`-shm`), reopen Room so migrations run if the file is older, then validate invariants. Reject files from newer schema versions.
-- File restore replaces the entire database; it cannot merge. It is best kept as an internal/debug/device-transfer feature or clearly labeled "full replacement".
-- Android Auto Backup/cloud backup is not a substitute for a verified app-level restore flow. Exclude WAL/SHM and sensitive DB from unencrypted cloud backup unless the backup is encrypted and the restore path is tested.
+- File restore replaces the entire database; it cannot merge. It is best kept as an internal/debug/device-transfer feature or clearly labeled "full replacement"; the user-facing restore path is the encrypted logical backup.
+- No automatic cloud backup is implemented in v1. Disable/exclude the wallet database, WAL/shared-memory files, DataStore, and exports from unencrypted Android Auto Backup/cloud backup; any future cloud backup feature requires an explicit encrypted design and tested restore path.
 
 ### 7.5 Security and Privacy of Backups
 
-Financial data, phone numbers, notes, and audit JSON are sensitive. Store backups in app-private storage or SAF with explicit user consent; encrypt archives using Android Keystore-backed authenticated encryption (AES-GCM) or a user-passphrase-derived key. A SHA-256 checksum is integrity against corruption, not a substitute for authentication/encryption. Expire temporary export files and avoid logging payloads. Document backup retention and deletion behavior.
+Financial data, phone numbers, notes, and audit JSON are sensitive. Backup export is encrypted with authenticated encryption (for example AES-GCM) using a key derived from a user-supplied passphrase with a stored salt and a deliberately slow KDF appropriate for low-end Android devices. Store backups in app-private storage or SAF with explicit user consent. A SHA-256 checksum is integrity against corruption, not a substitute for authentication/encryption. The passphrase is required for both export and restore; there is no automatic cloud backup and no plaintext export path in v1. Expire temporary export files, never leave plaintext temporary files, and avoid logging payloads. Document backup retention and deletion behavior, including automatic safety backups created before restore.
 
 ---
 
@@ -747,7 +803,7 @@ Specific policies:
 - Never reinterpret existing minor-unit values when changing currency scale; either keep the old scale represented by stored history or write an explicit, tested conversion migration with an app-version gate.
 - Never introduce floating point into a migration. If conversion between units is needed, do exact integer math and assert invariants.
 - If triggers/views/CHECK hardening are used, recreate them in every migration that rebuilds/drops their tables and add behavior tests (Room schema validation does not fully represent triggers).
-- Seed currencies/settings in migration for existing installs; make seeds conflict-safe (`INSERT OR IGNORE` only for immutable catalog rows, never for financial data).
+- Seed LKR currency (scale 2) and wallet settings in migration for existing installs; make seeds conflict-safe (`INSERT OR IGNORE` only for immutable catalog rows, never for financial data). DataStore app preferences are not migrated as Room rows.
 - Keep migration code in versioned classes, not conditionals based on current code paths that may change later. Migrations must be self-contained and never depend on mutable current-domain defaults.
 
 ### 8.3 Schema Evolution Examples
@@ -779,11 +835,12 @@ All tests use injected deterministic `Clock`, date provider, and ID generator. U
 
 ### 9.1 Money and Checked Arithmetic (JVM unit tests)
 
-- Parse/format round-trip for scales 0, 2, 3; reject negative, zero (for transaction amounts), blank, non-numeric, extra decimals, oversized values.
+- Parse/format round-trip for scale 2 (LKR), plus generic catalog scale 0/3 formatter coverage where retained; reject negative, zero (for transaction amounts), blank, non-numeric, extra decimals, oversized values.
 - `Long.MAX_VALUE` parsing/sum overflow returns `AmountOverflow`, never wraps; distinguish `Long.MIN_VALUE` from valid positive money.
 - `addExact`/`subtractExact`/`multiplyExact` wrappers throw/map correctly; balance fold rejects overflow.
 - Formatting uses exact integer/BigDecimal output, including locale grouping; test Unicode/currency symbols and no Double path.
 - Property-based test: random amounts and scales round-trip through parse/format/backup string without loss.
+- v1 limits and currency: reject non-LKR; accept exact maximum transaction `9,999,999,999` minor units and reject +1; accept exact maximum account balance `99,999,999,999` minor units and reject +1.
 
 ### 9.2 Ledger Rules (pure JVM domain tests)
 
@@ -791,15 +848,20 @@ All tests use injected deterministic `Clock`, date provider, and ID generator. U
 - Independent sides: same person owes and is owed simultaneously; balances remain gross; no automatic netting.
 - Partial repayment: one repayment against part of one obligation; multiple repayments against one obligation; repayment split across multiple obligations; FIFO deterministic order.
 - Overpayment prevention: repayment exceeds obligation remaining; repayment exceeds total eligible capacity; cross-account/person/currency allocation rejected; unallocated repayment rejected; zero allocation rejected.
-- Backdating: earlier obligation allowed; earlier repayment rejected when no eligible capacity; same-day obligation/repayment allowed; moving obligation after allocated repayment rejected; moving repayment before allocated obligation rejected; adding backdated entries respects historical capacity.
-- Edit rules: amount/date/note updates; lowering obligation below allocated sum rejected; repayment amount change requires matching allocation plan; allocation replacement atomic; immutable type/account changes rejected.
-- Delete rules: delete repayment removes allocations and restores capacity; delete unused obligation succeeds; delete allocated obligation blocked without valid reallocation; delete obligation with valid reallocation succeeds; deleted rows excluded from balances; audit snapshot contains before/after.
-- Archive/closed-account rules; person hard-delete blocked when history exists.
+- Backdating: earlier obligation allowed; past dates before account/person creation allowed; earlier repayment rejected when no eligible capacity; same-day obligation/repayment allowed with obligations ordered before repayments so running balance never shows a misleading negative; moving obligation after allocated repayment rejected; moving repayment before allocated obligation rejected; adding backdated entries respects historical capacity.
+- Same-day ordering: deterministic obligation-before-repayment ordering yields non-negative running balances; derived net display per person/wallet includes archived people.
+- Account close: closing a zero-balance account succeeds; closing an account with outstanding balance is rejected with `AccountHasOutstandingBalance`.
+- Edit rules: amount/date/note updates; lowering obligation below allocated sum rejected; repayment amount change requires matching allocation plan; allocation replacement atomic; immutable type/account changes rejected; LKR/limit validation enforced.
+- Delete rules: every person/transaction delete requires explicit confirmation; delete repayment removes allocations and restores capacity; delete unused obligation succeeds; delete allocated obligation blocked without valid reallocation; delete obligation with valid reallocation succeeds; deleted rows excluded from balances; one aggregate audit snapshot contains before/after and every affected transaction/allocation ID.
+- Archive/closed-account rules; person hard-delete blocked when history exists; archived people's balances included in wallet-wide totals.
 
 ### 9.3 Room DAO / Repository Instrumented Tests
 
 - Entity constraints: FK rejects orphan account/transaction/allocation; unique account natural key; unique idempotency key; composite allocation PK prevents duplicate pair; positive-amount check/validation; version/required fields.
-- Repository create for all four types writes transaction + allocations + audit atomically; forced failure after transaction insert leaves no transaction, allocation, or audit row.
+- Repository create for all four types writes transaction + allocations + exactly one aggregate audit event atomically; forced failure after transaction insert leaves no transaction, allocation, or audit row; aggregate audit lists every affected transaction/allocation ID.
+- Destructive delete without explicit confirmation is rejected; close account with outstanding balance rejected; closing zero-balance account succeeds.
+- Limits/currency: amount above max, balance above max, and non-LKR currency are rejected and leave DB unchanged.
+- Every mutation command (create/edit/delete/restore) writes exactly one aggregate audit row, never one per child allocation.
 - Idempotent retry returns same transaction; same key with different payload returns `IdempotencyConflict`.
 - Optimistic concurrency: stale `expectedVersion` edit/delete returns `VersionConflict` and does not modify data.
 - Concurrent coroutine test (real file/in-memory DB): two simultaneous full repayments against one obligation; at most one succeeds and final remaining is non-negative; concurrent edits serialized.
@@ -808,27 +870,30 @@ All tests use injected deterministic `Clock`, date provider, and ID generator. U
 
 ### 9.4 Report/PDF Data Tests
 
-- Golden fixture with multiple people, both account sides, partial/split repayments, backdated rows, soft-deleted row, archived person, and two currencies.
+- Golden fixture with multiple people, both account sides, partial/split repayments, backdated rows, soft-deleted row, archived person. (v1 uses LKR only.)
 - As-of boundary tests: `fromDate`/`asOfDate` inclusive/exclusive boundaries; opening balance before `fromDate`; running balance equals direct computed balance at every line; closing equals direct as-of balance.
-- Deterministic ordering for same-day rows (`recorded_at`, `id` tie-break).
+- Deterministic ordering for same-day rows: obligations before repayments, then `(recorded_at, id)` tie-break; running balance is never negative on same-day rows.
 - Deleted transactions excluded by default; audit/voided report includes them with status; person/account/currency filters.
-- Multi-currency never summed together; receivable/payable never netted in summary; zero/negative/overflow checks.
+- Reports show separate gross receivable/payable balances and derived net per person and wallet-wide; no netting replaces gross ledgers; archived people included in wallet-wide totals; per-currency separation; zero/negative/overflow checks.
+- v1 required report types: individual person statement, separate To Be Received and To Be Paid reports, and all-people summary; `report_exports.model_json` is required and immutable for every exported PDF.
 - Snapshot consistency: blocking writer or concurrent update during report model build cannot produce mismatched totals.
-- PDF formatter/golden test: minor-unit formatting for scale 0/2/3, locale grouping, long names/notes, Unicode font/escaping, pagination; exact round-trip of stored model snapshot (if enabled).
+- PDF formatter/golden test: minor-unit formatting for LKR scale 2 (plus catalog scale boundaries where retained), locale grouping, long names/notes, Unicode font/escaping, pagination; exact reproduction from stored immutable `model_json` snapshots.
 
 ### 9.5 Backup/Restore Tests
 
-- Full round-trip export → restore (REPLACE_ALL) of fixture containing all tables, soft-deleted rows, audit, extreme `Long` values, Unicode, idempotency metadata, settings, report snapshot; restored canonical model equals original and invariants pass.
-- Checksum tampering, invalid JSON, unsupported newer format/schema, wrong counts, duplicate IDs, orphan FKs, wrong currency scale, over-allocated obligation, unallocated repayment, allocation to deleted transaction, cross-account allocation: each rejected before live writes; original DB unchanged.
-- Failure injection mid-restore (e.g., constraint failure/insert exception) rolls back completely; original data intact; no partial reset.
-- Merge mode: missing rows inserted; identical existing rows accepted; colliding IDs/natural keys/idempotency keys rejected; resulting account invariants validated.
+- Full round-trip export → restore (REPLACE_ALL) of passphrase-encrypted fixture containing all tables, soft-deleted rows, audit, extreme valid LKR amounts, Unicode, idempotency metadata, wallet settings, DataStore app settings, report immutable model snapshots; ISO dates/UTC timestamps/canonical SHA-256 preserved; `wallet_id` preserved exactly; restored canonical model equals original and invariants pass.
+- Automated safety backup is created before any live delete during REPLACE_ALL; safety-backup failure aborts restore without changing live data.
+- Restore atomicity: failure injection mid-restore (constraint failure/insert exception/DataStore failure) rolls back Room and reverts DataStore settings completely; original data and settings intact; no partial reset; crash-recovery journal leaves no half-restored state.
+- Checksum/canonical JSON tampering, invalid JSON, unsupported newer format/schema, wrong counts, duplicate IDs, orphan FKs, non-LKR currency, amounts/balances over v1 limits, wrong currency scale, over-allocated obligation, unallocated repayment, allocation to deleted transaction, cross-account allocation: each rejected before live writes; original DB unchanged.
+- Wrong passphrase/authentication failure rejected; plaintext/unencrypted backup rejected; missing immutable `model_json` rejected.
+- Merge restore attempt rejected in v1 with `UnsupportedRestoreMode`; restore is replace-only.
 - Old backup format/schema upgrader tests; restore of backup with missing external PDF reports reports missing files without failing ledger restore.
-- SQLite file snapshot tests: WAL checkpoint/consistency, file restore with migration, newer-schema rejection, stale `-wal` cleanup (if implemented).
-- Export during concurrent writes yields a consistent snapshot (no torn ledger).
+- SQLite file snapshot tests: WAL checkpoint/consistency, file restore with migration, newer-schema rejection, stale `-wal` cleanup (if implemented); no automatic cloud backup.
+- Export during concurrent writes yields a consistent snapshot (no torn ledger); export includes DataStore settings and is encrypted with a user passphrase.
 
 ### 9.6 Property-Based / Fuzz Tests
 
-- Generate random sequences of valid creates, edits, backdated entries, partial/split repayments, deletes, and reallocations. After each operation assert all `LedgerInvariants`, checked arithmetic success/typed error, and deterministic report totals.
+- Generate random sequences of valid creates, edits, backdated entries, partial/split repayments, deletes, reallocations, and close attempts. After each operation assert all `LedgerInvariants`, currency/limit rules, checked arithmetic success/typed error, and deterministic report totals.
 - Generate invalid allocation/amount/date combinations and assert they are rejected without mutation.
 - Randomly export and restore valid models and assert canonical equality and invariant preservation.
 
@@ -840,7 +905,7 @@ All tests use injected deterministic `Clock`, date provider, and ID generator. U
 
 ### 9.8 Test Fixtures and CI Gates
 
-- Deterministic fixtures/builders for money, dates, IDs, people, accounts, obligations, repayments, allocations, and backups.
+- Deterministic fixtures/builders for money, dates, IDs (UUIDv4), people, accounts, obligations, repayments, allocations, backups, and DataStore app settings.
 - CI must run JVM unit/property tests, instrumentation tests (Room/DAO/repository/report/migration), and static checks that production config does not enable destructive migrations.
 - Include a performance smoke test/benchmark for a large account (e.g., thousands of transactions) to measure `validateAccount` and export/restore; set a threshold/alert rather than assuming scale.
 
@@ -851,46 +916,47 @@ All tests use injected deterministic `Clock`, date provider, and ID generator. U
 | # | Risk | Impact | Mitigation |
 | --- | --- | --- | --- |
 | R1 | Cross-table ledger invariants (allocation sums, type/account match, date ordering, active references) cannot all be expressed as simple Room annotations. Direct SQL, restore bugs, or future code could bypass validation. | Corrupt balances/overpayment. | Single write facade; validate inside every write transaction; validate Phase 1 on restore; DB constraints for what Room supports; optional triggers recreated in migrations; invariant tests/property tests; never expose raw write DAOs to UI. |
-| R2 | SQL aggregates or Kotlin sums can overflow 64-bit minor units; SQLite type coercion can differ if real values ever enter. | Wrong balances or crashes; silent corruption. | Integer-only columns/expressions; checked Kotlin arithmetic for critical folds; SQL `SUM` only over integers and not `TOTAL()`; overflow error tests; set a documented practical maximum; never store/derive money from doubles. |
+| R2 | SQL aggregates or Kotlin sums can overflow 64-bit minor units; SQLite type coercion can differ if real values ever enter. | Wrong balances or crashes; silent corruption. | Integer-only columns/expressions; checked Kotlin arithmetic for critical folds; SQL `SUM` only over integers and not `TOTAL()`; overflow error tests; enforce fixed v1 LKR limits (max transaction 9,999,999,999 minor units; max account balance 99,999,999,999 minor units); never store/derive money from doubles. |
 | R3 | `validateAccount` replay cost grows with account history; running it on every write can cause UI jank/long write locks on large ledgers. | Slow edits/reports; blocked writers; ANR. | Indexed pre-checks plus replay for affected account; background dispatcher; benchmark at realistic scale; revisit with derived snapshots/materialized balance cache only if rebuilt in same transaction and verifiable. Long transactions avoided. |
-| R4 | Backdated edits/deletions can invalidate historical allocations or alter already-issued reports. | Rejected edits confuse users; previously issued PDFs differ from current data. | Explicit allocation plan errors with available capacity; atomic revalidation; snapshot report exports (`model_json`) or archived PDFs for reproducibility; clear "as of/current" semantics. |
-| R5 | Soft delete vs privacy/hard-delete expectations and audit PII retention. | Regulatory/privacy concerns; audit bloat. | Default soft delete with documented retention; explicit purge/export policy; encrypted backups; avoid logging PII; decide retention period; purge only via audited maintenance with backup considerations. |
+| R4 | Backdated edits/deletions can invalidate historical allocations or alter already-issued reports. | Rejected edits confuse users; previously issued PDFs differ from current data. | Explicit allocation plan errors with available capacity; atomic revalidation; immutable `model_json` snapshot stored for every exported PDF; clear "as of/current" semantics. |
+| R5 | Soft delete vs privacy/hard-delete expectations and audit PII retention; accidental destructive deletion. | Regulatory/privacy concerns; audit bloat; accidental data loss. | Default soft delete with explicit confirmation before person/transaction deletion; documented retention; explicit purge/export policy; encrypted backups; avoid logging PII; decide retention period; purge only via audited maintenance with backup considerations. |
 | R6 | Concurrency and offline retries: double taps, concurrent repays, stale edits, clock skew, Room nested transaction misuse. | Duplicate transactions, lost edits, overpayment. | Single-writer Room transactions; idempotency key + hash; optimistic version predicates; `withTransaction` at service boundary; injected clock; concurrent tests; no validation outside transaction. |
 | R7 | Migration failure or destructive fallback bricks the app; schema export/triggers/constraints drift. | Data loss/inability to open DB. | Export schemas in VCS; forward-only explicit migrations; no production destructive fallback; migration tests from every version; validate constraints/triggers; pre-migration backup guidance; rollback on failure. |
-| R8 | Backup format/schema mismatch, partial restore, tampered/invalid data, missing PDF files, huge backup memory/ANR. | Data loss or invalid ledger after restore. | Versioned backup format; checksum; full Phase 1 invariant validation; single atomic transaction; reject conflicts/newer versions; streaming export; transactional replace; test failure injection/tamper; encrypt backups. |
+| R8 | Backup format/schema mismatch, partial restore, tampered/invalid data, missing PDF files, huge backup memory/ANR. | Data loss or invalid ledger after restore. | Versioned backup format; canonical JSON SHA-256; passphrase-encrypted export; full Phase 1 invariant validation; automatic safety backup before replace; single coordinated atomic transaction with crash-safe DataStore journal; replace-only in v1; reject merge/newer versions; streaming export; test failure injection/tamper. |
 | R9 | File backup copied while WAL is uncheckpointed or DB open; restore leaves stale WAL/SHM. | Corrupt/incomplete snapshot. | Use `VACUUM INTO` or checkpoint+close before copy; verify SQLite header/`integrity_check`; atomic replace and remove WAL/SHM; test file restore/migration. Prefer logical backup for user flow. |
-| R10 | Multi-currency display/aggregation mistakes (summing currencies, wrong scale, locale rounding). | Misleading PDFs/balances. | Per-currency accounts; scale from catalog; no FX; report models separate by currency; exact integer/BigDecimal formatting; golden tests. |
+| R10 | Multi-currency display/aggregation mistakes (summing currencies, wrong scale, locale rounding). | Misleading PDFs/balances. | v1 supports LKR only (scale 2); per-account currency isolation retained; no FX; report models separate by currency/side; exact integer/BigDecimal formatting; golden tests. |
 | R11 | Date/timezone bugs: storing dates as UTC instants shifts calendar dates; device timezone changes alter reports. | Transactions on wrong day; wrong backdating. | Store `effective_date` as epoch day chosen by user; store timestamps separately UTC; format dates in configured report timezone; injected date provider; date boundary tests. |
-| R12 | ID/order assumptions in backups/sync (UUIDv7/ULID clock skew, merge collisions). | Nondeterministic ordering or conflicts. | Use collision-resistant app IDs; ordering tie-breaks on recorded_at+id; date-level accounting; merge rejects conflicts explicitly; future sync needs tombstones/version vectors (not in v1). |
+| R12 | ID/order assumptions in backups/sync (clock skew, merge collisions). | Nondeterministic ordering or conflicts. | App-generated UUIDv4 IDs only in v1; ordering tie-breaks on obligations-before-repayments then recorded_at+id; date-level accounting; no merge restore; future sync needs tombstones/version vectors (not in v1). |
 | R13 | Report generation inside a long read transaction or formatting from `Long` naively (`Long` as rupees → `Double`). | Lock contention, wrong PDF amounts. | Build immutable report model in short snapshot transaction; render outside; central exact formatter; snapshot tests. |
-| R14 | Android Auto Backup/cloud backup or logs leak financial data. | Privacy/security breach. | App-managed encrypted backups; exclude sensitive DB/WAL from unencrypted auto backup or encrypt; redact logs; SAF/app-private temp cleanup. |
+| R14 | Android Auto Backup/cloud backup or logs leak financial data. | Privacy/security breach. | App-managed passphrase-encrypted backups; no automatic cloud backup in v1; exclude sensitive DB/WAL/DataStore from unencrypted auto backup; redact logs; SAF/app-private temp cleanup. |
 | R15 | Trigger/check hardening added in callbacks can disappear on table rebuild/migration, giving false sense of enforcement. | Constraint gaps after upgrade. | Treat repository validation as authoritative; if triggers are used, recreate in every migration and test behavior; migration schema tests. |
+| R16 | App preferences live in Android DataStore outside the Room SQLite transaction, risking a half-restored wallet/settings state during restore. | Ledger restored with stale or partial settings (theme/language/WhatsApp/report preferences). | Validate settings in Phase 1; restore Room + DataStore as one coordinated operation with crash-safe journal/pending marker and rollback of prior DataStore snapshot on failure. |
 
 ---
 
-## 11. Unresolved Decisions (Require Product/Owner Input)
+## 11. Decision Register (Resolved for v1; Historical Open Decisions)
 
-Recommended defaults are listed so implementation can proceed if no decision is made, but each item should be confirmed.
+The table is retained as the decision register. All D1–D18 are resolved for v1 by §13–§14; rows whose earlier wording was stale or superseded (including D3–D6, D8, D10–D12, D17) are updated below to the resolved baseline, so no open-decision wording remains for implementation.
 
-| # | Decision | Recommended default | Why it matters |
+| # | Decision | Recommended default / resolved v1 baseline | Why it matters |
 | --- | --- | --- | --- |
 | D1 | Should overpayment/advance credit ever be allowed (person pays more than owed, creating a credit/negative receivable)? | **No** — reject overpayment; no unallocated repayments. If later desired, model an explicit credit/advance feature and migration, not negative amounts. | Defines ledger invariants, UI, and allocation schema; current design enforces strict prevention. |
 | D2 | Naming/labels of the four types and whether "received/paid" are strictly repayments. | Canonical codes in §2.2; localize UI labels. Reject generic income/expense interpretation. | Prevents domain ambiguity and enum churn. |
-| D3 | Should TO BE RECEIVED and TO BE PAID be netted for display or settlement? | Keep separate gross accounts; optional UI-only "net position" clearly labeled; no DB netting. | Netting changes balances/report semantics and requires settlement transactions. |
-| D4 | Multi-currency support: single wallet currency vs per-person multi-currency; FX conversion? | Per-account currency without FX; default one currency; never sum across currencies. Add FX only with explicit rate model. | Affects accounts uniqueness, reporting, and money precision. |
-| D5 | Default currency, supported currency scales, max transaction/aggregate limits, rounding/format rules. | Configure at wallet setup; reject rounding; documented per-currency max with overflow guard. | Needed for input validation/PDF formatting and overflow headroom. |
-| D6 | Backdating policy: allow future dates? minimum date (before person/account creation)? same-day ordering? | Reject future dates by default (`allow_future_dated=0`); allow any past date; date-level buckets and same-day eligibility as specified. | Affects validation UX and chronology. Add `effective_time` only if intra-day ordering is truly required. |
+| D3 | Should TO BE RECEIVED and TO BE PAID be netted for display or settlement? | **Resolved (§14.6):** Keep separate gross ledgers; show clearly labeled derived net per person and wallet-wide (TO_BE_RECEIVED − TO_BE_PAID) for display/reporting only; no DB/settlement netting; include archived people in wallet totals. | Netting changes balances/report semantics and requires settlement transactions. |
+| D4 | Multi-currency support: single wallet currency vs per-person multi-currency; FX conversion? | **Resolved (§14.4):** LKR only in v1 (scale 2); no FX or other currencies; never sum across currencies. Future currency support requires an explicit design/migration. | Affects accounts uniqueness, reporting, and money precision. |
+| D5 | Default currency, supported currency scales, max transaction/aggregate limits, rounding/format rules. | **Resolved (§13, §14.4):** LKR only (scale 2); maximum single transaction Rs 99,999,999.99 (`9,999,999,999` minor units); maximum outstanding balance per account Rs 999,999,999.99 (`99,999,999,999` minor units); reject silent rounding and extra fractional digits; enforce checked 64-bit arithmetic. | Needed for input validation/PDF formatting and overflow headroom. |
+| D6 | Backdating policy: allow future dates? minimum date (before person/account creation)? same-day ordering? | **Resolved (§14.7, §14.8):** Reject future dates by default (`allow_future_dated=0`); allow any past date including before account/person creation; date-level buckets and same-day eligibility; deterministic ordering with obligations before repayments on the same date to keep running balances non-negative. | Affects validation UX and chronology. Add `effective_time` only if intra-day ordering is truly required. |
 | D7 | Are `type`, `person`, and account structural fields editable after creation? | Immutable; delete+recreate for changes. | Determines conversion/reallocation complexity and audit semantics. |
-| D8 | Delete/mutation policy: soft delete only vs restore deleted rows; obligation deletion auto-reallocate vs block; person archive vs delete; audit retention/GDPR purge. | Soft delete + audit; block allocated-obligation delete without plan; archive people with history; define retention before purge. | Affects schema tombstone handling, reports, and privacy compliance. |
+| D8 | Delete/mutation policy: soft delete only vs restore deleted rows; obligation deletion auto-reallocate vs block; person archive vs delete; audit retention/GDPR purge. | **Resolved (§14.1):** Soft delete + audit; explicit confirmation before destructive person/transaction deletion; block allocated-obligation delete without plan; archive people with history; define retention before purge. | Affects schema tombstone handling, reports, and privacy compliance. |
 | D9 | Allocation UX: mandatory explicit splits vs automatic FIFO with optional override; which strategy is default; how edits propose reallocation. | Explicit stored allocations; FIFO proposal by default; user can edit split before save. | Affects repository command API and PDF detail. |
-| D10 | Report reproducibility: store immutable `model_json` for every export? Which reports include deleted/voided rows? Include zero-balance people? Report timezone/locale? | Exclude deleted/voided from financial reports; include only nonzero people in summary; store `model_json` snapshot when exact reproduction is promised (or always for exported PDFs). | Affects storage growth, report_exports schema usage, and historical accuracy. |
-| D11 | Backup transport/format: is JSON primary and file copy debug-only? Merge mode needed? Which tables (audit/report snapshots) included? Automatic cloud backup? Encryption/key recovery? | JSON primary with replace; merge optional reject-on-conflict; include active + tombstones + audit + report metadata/snapshots; encrypted app-managed export; no plaintext cloud auto backup. | Affects format, security, restore UX, and data-loss recovery. |
-| D12 | Multi-device/sync plans: IDs (UUIDv4 vs UUIDv7/ULID), device identity, conflict resolution, tombstones retention. | UUIDv4/ULID app-generated; single-device v1; preserve tombstones; add sync design separately. | ID format and tombstone policy affect future merge/sync and backup collisions. |
+| D10 | Report reproducibility: store immutable `model_json` for every export? Which reports include deleted/voided rows? Include zero-balance people? Report timezone/locale? | **Resolved (§14.2, §14.12):** Store an immutable `model_json` snapshot for every exported PDF; exclude deleted/voided rows from default financial reports; include only nonzero people in default summary rows while wallet totals include archived people; audit/voided report is opt-in; include person statements, separate To Be Received and To Be Paid reports, and all-people summary. | Affects storage growth, report_exports schema usage, and historical accuracy. |
+| D11 | Backup transport/format: is JSON primary and file copy debug-only? Merge mode needed? Which tables (audit/report snapshots) included? Automatic cloud backup? Encryption/key recovery? | **Resolved (§14.5, §14.10, §14.11):** Encrypted passphrase-protected logical JSON is primary and replace-only in v1 (no merge restore); include active rows + tombstones + audit + report metadata/immutable snapshots + wallet settings + DataStore app settings + currencies (LKR); ISO dates, UTC timestamps, canonical JSON SHA-256; preserve `wallet_id`; no automatic cloud backup; SQLite file snapshot internal/debug only. | Affects format, security, restore UX, and data-loss recovery. |
+| D12 | Multi-device/sync plans: IDs (UUIDv4 vs UUIDv7/ULID), device identity, conflict resolution, tombstones retention. | **Resolved (§14.3):** App-generated UUIDv4 IDs only; single-device offline operation in v1; preserve tombstones; add sync design separately. | ID format and tombstone policy affect future merge/sync and backup collisions. |
 | D13 | Performance/scale target and whether to materialize derived balances/report summaries. | Keep derived source of truth; targeted benchmarks; add transactionally maintained cache only if measurements justify. | Full-account replay/correctness strategy depends on expected data sizes. |
 | D14 | Authentication/actor model for audit (`actor`, device/user profile) and whether audit is user-visible. | Single local profile/device actor; audit internal unless audit report requested. | Affects audit schema/security and screen design. |
-| D15 | Person/account hard-delete maintenance, data export/erasure, and backup implications. | No hard delete by default; explicit maintenance purge with warnings/audit and backup rotation. | Privacy/regulatory and referential integrity decisions. |
+| D15 | Person/account hard-delete maintenance, data export/erasure, and backup implications. | No hard delete by default; hard delete of an empty person requires explicit confirmation; explicit maintenance purge with warnings/audit and backup rotation. | Privacy/regulatory and referential integrity decisions. |
 | D16 | Whether triggers/views are adopted for DB hardening vs repository-only validation. | Repository validation authoritative; optional triggers only if team commits to migration/test maintenance. | Affects schema migration complexity and defense-in-depth. |
-| D17 | Exact PDF templates/content (allocation detail, page headers, signatures, report numbering, currency/locale display). | Include clear as-of/from dates, type legend, allocation detail, generated timestamp, page numbers; no signature in v1. | Affects report data model/rendering and tests. |
+| D17 | Exact PDF templates/content (allocation detail, page headers, signatures, report numbering, currency/locale display). | **Resolved (§14.12):** Include person statements, separate To Be Received and To Be Paid reports, and all-people summary; clear as-of/from dates, type legend, allocation detail, generated timestamp, page numbers; store immutable `model_json` per export; no signature in v1. | Affects report data model/rendering and tests. |
 | D18 | Whether to support reversal transactions/refunds distinct from edit/delete, and handling of future settlement/netting operations. | No hidden reversal type in v1; use audited edit/delete with soft-delete history. | Adding a fifth transaction type requires explicit domain/migration change. |
 
 ---
@@ -899,31 +965,37 @@ Recommended defaults are listed so implementation can proceed if no decision is 
 
 The architecture is satisfied when:
 
-- [ ] Room database exports schema JSON and has entities/indices/FKs matching §3.
-- [ ] Four transaction types map exactly to separate account sides and balance formulas.
-- [ ] All money is `Long` minor units; no floating-point money paths; checked arithmetic wrappers cover all folds/parses.
+- [ ] Room database exports schema JSON and has entities/indices/FKs matching §3; IDs are app-generated UUIDv4.
+- [ ] Four transaction types map exactly to separate account sides and balance formulas; v1 accepts LKR only and enforces transaction/account limits.
+- [ ] All money is `Long` minor units; no floating-point money paths; checked arithmetic wrappers cover all folds/parses; max transaction Rs 99,999,999.99 and max account balance Rs 999,999,999.99 enforced.
 - [ ] Every repayment has explicit allocations summing to its amount; obligation remaining is derived and never negative.
 - [ ] Overpayment is rejected atomically at obligation, date, account, and currency boundaries.
-- [ ] Backdated create/edit/delete revalidates affected account invariants inside the same transaction.
-- [ ] Edit/delete are audited, soft-deleted rows excluded from active queries/reports, version conflicts rejected, and idempotency handling tested.
+- [ ] Backdated create/edit/delete (including dates before account creation) revalidates affected account invariants inside the same transaction; accounts with outstanding balance cannot be closed.
+- [ ] Same-day display/report/running balances order obligations before repayments deterministically and never show misleading negative intermediate balances.
+- [ ] Edit/delete are audited, soft-deleted rows excluded from active queries/reports, version conflicts rejected, and idempotency handling tested; destructive person/transaction deletion requires explicit confirmation.
+- [ ] Every write command writes exactly one aggregate audit event (including every affected transaction and allocation ID) in the same transaction.
 - [ ] No multi-row mutation can partially commit; validation and writes share one transaction.
-- [ ] Report models are immutable, consistent snapshots built inside a read transaction; PDF rendering formats exact minor units outside transactions.
-- [ ] Logical backup validates fully before an all-or-nothing restore; file backup/restore guidance is implemented safely; backups are encrypted/protected.
+- [ ] Report models are immutable, consistent snapshots built inside a read transaction; PDF rendering formats exact minor units outside transactions; every exported PDF stores immutable `model_json`.
+- [ ] Reports show separate gross To Be Received and To Be Paid balances plus derived net per person and wallet-wide; archived people's balances are included in wallet-wide totals; exported report set includes person statements, separate To Be Received and To Be Paid reports, and all-people summary.
+- [ ] Settings: theme, language, WhatsApp preference (default OFF), and report preferences are stored in Android DataStore and included in backups.
+- [ ] Logical backup validates fully before an all-or-nothing replace-only restore; automatic safety backup is created before REPLACE_ALL; backup uses ISO dates, UTC timestamps, canonical JSON SHA-256; preserves `wallet_id`; export is encrypted with a user passphrase; no merge restore and no automatic cloud backup.
+- [ ] File backup/restore guidance is implemented safely and remains internal/debug/device-transfer only.
 - [ ] Migrations are forward-only, exported, non-destructive, and tested from every version with data preservation and invariant checks.
 - [ ] Essential tests in §9 exist and run in CI, including property/concurrency/migration/backup tests.
-- [ ] Risks in §10 are accepted/mitigated and decisions in §11 are recorded with owners.
+- [ ] Risks in §10 are accepted/mitigated and decisions in §11/§13/§14 are recorded and resolved.
 
 ---
 
 ## 13. Owner-Confirmed Decisions for HAALA WALLET v1
 
-This section records the owner-confirmed resolutions for v1. The original unresolved-decisions table in §11 is preserved unchanged as the historical record of the questions; all decisions D1–D18 are resolved here using the approved defaults and the confirmed v1 constraints below.
+This section records the owner-confirmed resolutions for v1. The original unresolved-decisions table in §11 is retained as the historical decision register, with superseded rows updated to resolved wording; all decisions D1–D18 are resolved here using the approved defaults and the confirmed v1 constraints below, and are further refined by the approved implementation addendum in §14. All previously approved D1–D18 ledger rules remain in force.
 
 ### 13.1 Confirmed v1 Constraints
 
-- **Default wallet currency:** `LKR`. `wallet_settings.default_currency_code` is seeded/configured to `LKR` for v1. The `INR` value in the illustrative §7.1 JSON snippet is only an example.
-- **Separate ledgers:** `TO_BE_RECEIVED` and `TO_BE_PAID` remain two separate gross ledgers. The same person may have both receivable and payable accounts; a person in one ledger is not excluded from the other.
-- **Overall balance:** `Overall balance = closing TO_BE_RECEIVED − closing TO_BE_PAID`. This is a derived display/reporting value per currency (v1 default: `LKR`) and does not replace or net the underlying ledgers. Cross-currency aggregation remains prohibited by §6.1.
+- **Supported wallet currency:** `LKR` only in v1 (ISO 4217, scale 2). `wallet_settings.default_currency_code` is seeded/configured to `LKR`; the §7.1 illustrative JSON uses `LKR` as well. Other currencies and FX are out of scope for v1.
+- **Separate ledgers:** `TO_BE_RECEIVED` and `TO_BE_PAID` remain two separate gross ledgers. The same person may have both receivable and payable accounts; a person in one ledger is not excluded from the other. Both gross balances are always shown.
+- **Overall balance:** `Overall balance = closing TO_BE_RECEIVED − closing TO_BE_PAID`. This is a derived display/reporting value only, shown per person and wallet-wide (v1 currency: `LKR`), and never stored as a ledger value or used for allocation/settlement. It does not replace or net the underlying gross ledgers. Cross-currency aggregation remains prohibited. Wallet-wide totals include archived people's outstanding balances.
+- **Account closure:** An account with an outstanding balance cannot be closed; closing requires derived closing balance zero.
 - **Transaction types:** Exactly four transaction types: `LEND`, `RECEIVE_REPAYMENT`, `BORROW`, `PAY_REPAYMENT`. No fifth type, reversal type, or settlement type is added in v1.
 - **Operation mode:** Offline-first, single-device operation for v1. There is no multi-device sync, cloud sync, or multi-user login in v1.
 
@@ -935,22 +1007,87 @@ All decisions below are **Resolved** for HAALA WALLET v1.
 | --- | --- | --- | --- |
 | D1 | Overpayment / advance credit | Reject overpayment and unallocated repayments; no credit/advance balance is supported. Any future credit feature requires an explicit model and migration, never negative amounts. | Resolved |
 | D2 | Type naming and semantics | Fix the canonical codes `LEND`, `RECEIVE_REPAYMENT`, `BORROW`, `PAY_REPAYMENT`; "received" and "paid" are strictly repayments, not generic income/expense. UI labels may be localized without changing stored codes. | Resolved |
-| D3 | Netting / offsetting | Keep `TO_BE_RECEIVED` and `TO_BE_PAID` as separate gross ledgers with no database or settlement netting; allow the same person in both ledgers. Overall balance = closing `TO_BE_RECEIVED` minus closing `TO_BE_PAID` for display/reporting only (per currency; see §13.1). | Resolved |
-| D4 | Multi-currency / FX | No FX conversion in v1. Keep per-account currency isolation and default to a single-currency `LKR` wallet; never sum across currencies. FX requires an explicit rate model in a future design. | Resolved |
-| D5 | Default currency, scales, limits, rounding | Default wallet currency is `LKR` (ISO 4217; scale 2). Keep the supported scale catalog 0–4 per §3.2; reject silent rounding and extra fractional digits; document practical per-currency maximum transaction/aggregate limits with checked 64-bit overflow guards. | Resolved |
-| D6 | Backdating policy | Reject future dates by default (`allow_future_dated = 0`); allow any past date. Use date-level buckets with same-day eligibility and deterministic `(effective_date, recorded_at, id)` ordering; do not add `effective_time` in v1. | Resolved |
+| D3 | Netting / offsetting | Keep `TO_BE_RECEIVED` and `TO_BE_PAID` as separate gross ledgers with no database or settlement netting; allow the same person in both ledgers. Show derived net (`closing TO_BE_RECEIVED − closing TO_BE_PAID`) per person and wallet-wide for display/reporting only (v1: `LKR`), including archived people in wallet totals; never replace the gross ledgers. | Resolved |
+| D4 | Multi-currency / FX | `LKR` only in v1 (scale 2); no FX conversion or other currencies. Per-account currency isolation remains in the schema for future migrations; never sum across currencies. FX requires an explicit rate model in a future design. | Resolved |
+| D5 | Default currency, scales, limits, rounding | **Resolved (§14.4):** `LKR` only (ISO 4217; scale 2); reject silent rounding and extra fractional digits; maximum single transaction Rs 99,999,999.99 (`9,999,999,999` minor units); maximum outstanding balance per account Rs 999,999,999.99 (`99,999,999,999` minor units); enforce with checked 64-bit arithmetic. | Resolved |
+| D6 | Backdating policy | Reject future dates by default (`allow_future_dated = 0`); allow any past date, including dates before account/person creation. Use date-level buckets with same-day eligibility; deterministic ordering is obligations before repayments on the same date, then `(recorded_at, id)` so running balances do not show misleading negative intermediates; do not add `effective_time` in v1. Closing requires zero balance. | Resolved |
 | D7 | Editability of type, person, and account structure | `type`, `person_id`, and account structural fields (`person_id`, `kind`, `currency_code`) are immutable after creation. Changes require an audited delete-and-recreate; no in-place type conversion. | Resolved |
-| D8 | Delete, mutation, and retention | Soft delete with audit is the default. Allocated-obligation deletion is blocked unless a valid reallocation plan is supplied; people with history are archived/soft-deleted; restoring deleted transactions is not in v1; define audit retention before any purge. | Resolved |
+| D8 | Delete, mutation, and retention | Soft delete with aggregate audit is the default; explicit confirmation is required before destructive person/transaction deletion; before `REPLACE_ALL` restore an automatic safety backup is created. Allocated-obligation deletion is blocked unless a valid reallocation plan is supplied; people with history are archived/soft-deleted; restoring deleted transactions is not in v1; define audit retention before any purge. | Resolved |
 | D9 | Allocation UX | Allocations are always persisted explicitly. Default proposal is deterministic FIFO (oldest eligible obligation first by `(effective_date, recorded_at, id)`); the user may edit the split before saving; edits use the same allocation/reallocation contract and validation. | Resolved |
-| D10 | Reports and reproducibility | Default financial reports exclude deleted/voided rows; the default all-people summary includes only people with nonzero balances; audit/voided reports are explicit opt-in. Store an immutable `report_exports.model_json` snapshot for exported PDFs/exact reproduction; format report dates in the configured report locale/timezone and store timestamps in UTC. | Resolved |
-| D11 | Backup and restore | Logical JSON is the primary user-facing backup with `REPLACE_ALL` as the default restore mode; optional merge mode rejects conflicts. Include active rows, tombstones, audit, report metadata/snapshots, settings, and currencies; use app-managed encrypted export; no plaintext cloud auto backup. SQLite file snapshot remains internal/debug/device-transfer only. | Resolved |
-| D12 | Multi-device, sync, and IDs | Offline-first, single-device operation for v1: no multi-device sync or conflict resolution yet. Use app-generated collision-resistant IDs (UUIDv4, or ULID/UUIDv7 only if time-ordered IDs are accepted); preserve tombstones; design sync separately later. | Resolved |
+| D10 | Reports and reproducibility | Default financial reports exclude deleted/voided rows; the default all-people summary includes only people with nonzero balance rows while wallet-wide totals include archived people's outstanding balances; audit/voided reports are explicit opt-in. Every exported PDF stores an immutable `report_exports.model_json` snapshot for exact reproduction; v1 reports include person statements, separate To Be Received and To Be Paid reports, and all-people summary. Format report dates in the configured report locale/timezone and store timestamps in UTC. | Resolved |
+| D11 | Backup and restore | Logical JSON is the primary user-facing backup, replace-only in v1 (`REPLACE_ALL` only; no merge restore). Encrypted export protected by a user passphrase; no automatic cloud backup. Include active rows, tombstones, audit, report metadata/immutable snapshots, `wallet_settings`, DataStore app settings (theme/language/WhatsApp/report preferences), and `currencies` (LKR). Use ISO dates, UTC timestamps, canonical JSON SHA-256, and preserve `wallet_id` on restore. Restore is atomic (including settings) and creates an automatic safety backup before replacing live data. SQLite file snapshot remains internal/debug/device-transfer only. | Resolved |
+| D12 | Multi-device, sync, and IDs | Offline-first, single-device operation for v1: no multi-device sync or conflict resolution yet. Use app-generated UUIDv4 IDs only (no ULID/UUIDv7 in v1); preserve tombstones; design sync separately later. | Resolved |
 | D13 | Performance, scale, and derived balances | Transactions remain the source of truth with derived balances; benchmark realistic personal-finance scale for validation, export, and restore. Add a materialized balance/report cache only if measurements justify it and it is transactionally maintained and verified. | Resolved |
 | D14 | Authentication and audit actor | Single local profile/device actor; no login or multi-user authentication in v1. The audit `actor` records this local device/profile identifier; audit remains internal unless an audit report is requested. | Resolved |
 | D15 | Hard delete, data export, and erasure | No hard delete by default; hard delete only for empty people with no history. Any maintenance purge is explicit, warned, audited, and followed by backup rotation; logical backup supports user data export. | Resolved |
 | D16 | Triggers and views hardening | Repository/domain validation is authoritative; use Room/SQLite constraints for additional hardening where supported. Triggers/views are not required in v1 and are optional only if the team commits to recreating and testing them in every migration. | Resolved |
-| D17 | PDF templates and content | PDFs include clear as-of/from dates, person/account identification, currency/scale, four-type legend, repayment allocation detail, generated timestamp, and page numbers; no signature in v1. Each export is identified by its `report_exports.id`. | Resolved |
+| D17 | PDF templates and content | PDFs include person statements, separate To Be Received and To Be Paid reports, and an all-people summary, with clear as-of/from dates, person/account identification, currency/scale, four-type legend, repayment allocation detail, generated timestamp, and page numbers; no signature in v1. Every exported PDF stores an immutable `report_exports.model_json` snapshot and is identified by its `report_exports.id`. | Resolved |
 | D18 | Reversal, refund, and settlement types | No hidden reversal/refund type and no fifth transaction type in v1; corrections use audited edit or soft delete with retained history. Future reversal or settlement/netting operations require an explicit domain and schema migration. | Resolved |
+
+---
+
+## 14. Approved Implementation Decisions Addendum (v1)
+
+This section records the 12 newly approved implementation decisions for HAALA WALLET v1 and reconciles them with §1–§13. Where earlier wording was less specific or stale, the updated sections and this addendum form one consistent implementation baseline. All previously approved D1–D18 ledger rules in §13 are preserved; the four transaction types, separate gross ledgers, no-overpayment rule, derived balances, integer minor units, checked arithmetic, and atomic write rules remain unchanged. Overall net balance is a derived display/report value only.
+
+### 14.1 Destructive deletion confirmation, safety backup, and atomic restore
+
+- Every destructive person or transaction deletion (including soft delete) requires explicit user confirmation; commands without confirmation are rejected with `ConfirmationRequired` (§5.2, §5.6, §5.9).
+- Before any `REPLACE_ALL` restore touches live data, the app automatically creates an encrypted safety backup of the current wallet (including DataStore app settings). If the safety backup fails, restore aborts with live data unchanged (§7.3).
+- Restore is atomic across Room and Android DataStore: if any validation, Room write, or settings write fails, neither the ledger nor settings changes; a crash-safe restore journal prevents half-restored state (§7.3, §9.5, R8, R16).
+
+### 14.2 Immutable PDF model snapshots
+
+Every exported PDF stores an immutable `report_exports.model_json` snapshot of the complete report model, written atomically with the export metadata and never updated. This makes every exported PDF reproducible. `model_json` is `NOT NULL`; there is no optional or open "snapshot mode" (§3.9, §6.3, §6.4, §9.4).
+
+### 14.3 App-generated UUIDv4 IDs
+
+All primary keys are app-generated UUIDv4 `TEXT` identifiers in canonical lowercase hyphenated form. ULID and UUIDv7 are not used in v1; backups preserve IDs exactly (§3.1, D12).
+
+### 14.4 Currency and limits (LKR only)
+
+v1 supports LKR only (scale 2). Limits are enforced with checked arithmetic on create, edit, validation, and restore:
+
+- Maximum single transaction: Rs 99,999,999.99 = `9,999,999,999` minor units.
+- Maximum outstanding/cumulative balance per account (at every effective date and at present): Rs 999,999,999.99 = `99,999,999,999` minor units.
+
+Non-LKR currencies are rejected with `CurrencyNotSupported`; limit violations return `TransactionLimitExceeded` or `BalanceLimitExceeded` without modifying data (§3.2, §4.1, §4.5, §5.4, §7.1, §7.3).
+
+### 14.5 Android DataStore settings and backup inclusion
+
+Theme, language, WhatsApp sharing preference (default OFF), and report preferences are stored in Android DataStore, not in Room (`wallet_settings` holds wallet identity and ledger-domain configuration only). All these preferences are included in every logical backup as `appSettings`, restored atomically with wallet data, and covered by backup validation and tests (§3.8, §3.10, §7.1, §7.3, §9.5).
+
+### 14.6 Gross ledgers and derived net balances
+
+Both separate ledger balances and derived net balances are shown per person and wallet-wide. Net balance = closing `TO_BE_RECEIVED` minus closing `TO_BE_PAID` (per currency; LKR in v1). Net is a derived display/report value only: it is never stored as a ledger value, never used for allocation or settlement, and never replaces or nets away the two gross ledgers. Wallet-wide totals include the outstanding balances of archived people (§2.3, §6.1–§6.3, §13.1).
+
+### 14.7 Past-dating and account closure
+
+Past-dated transactions are allowed, including effective dates before the account was created or before the person existed; `opened_on` does not restrict `effective_date`. An account with any outstanding balance cannot be closed; closing requires a derived closing balance of zero and otherwise fails with `AccountHasOutstandingBalance` (§2.5, §3.4, §5.5, §5.7).
+
+### 14.8 Deterministic same-day ordering
+
+For same-day display, statements, and running balances, obligations (`LEND`, `BORROW`) sort before repayments (`RECEIVE_REPAYMENT`, `PAY_REPAYMENT`) to avoid misleading negative intermediate balances. Deterministic order is `(effective_date, same_day_order, recorded_at, id)`, with obligations before repayments and `(recorded_at, id)` as the tie-break within each group. Validation replay uses the same order (§2.5, §5.4, §6.1, §6.3).
+
+### 14.9 One aggregate audit event per command
+
+Each successful write command records exactly one aggregate audit event in the same database transaction as its ledger changes. The event includes every affected transaction ID and allocation ID (plus before/after state as applicable) and the command `correlation_id`. Failed commands write nothing; per-row audit writes are not used (§2.6, §3.7, §5.3, §5.5, §5.6).
+
+### 14.10 Backup date/time and checksum conventions; preserve wallet_id
+
+Logical backups use ISO `YYYY-MM-DD` dates, UTC ISO-8601 timestamps with `Z`, and a SHA-256 checksum over canonical JSON (stable key order, UTF-8, no insignificant whitespace). `wallet_id` is validated against the header and preserved exactly during restore; restore never generates a new wallet ID. Backup includes `wallet_settings`, `currencies` (LKR), and DataStore `appSettings` (§7.1, §7.3).
+
+### 14.11 Replace-only encrypted restore; no merge; no automatic cloud backup
+
+Restore is replace-only (`REPLACE_ALL`) in v1. Merge restore is unsupported and rejected. Exports are encrypted and protected by a user passphrase; restore requires the passphrase. There is no automatic cloud backup in v1; the SQLite file snapshot remains internal/debug/device-transfer only (§7.3–§7.5, §1.2, D11).
+
+### 14.12 PDF report set
+
+PDF reports include individual person statements, separate To Be Received and To Be Paid reports, and an all-people summary (with account statement and audit report available as specified). Reports show separate gross ledger balances and clearly labeled derived net balances per person and wallet-wide, include archived people's outstanding balances in wallet-wide totals, and store immutable `model_json` for every exported PDF (§3.9, §6.2–§6.4, D17).
+
+### 14.13 Reconciliation notes
+
+The following stale statements were reconciled in place: §7.1's default currency example changed from `INR` to `LKR`; §3.9's open wording about `model_json` and §11's open wording for D5, D10, and D12 were resolved; optional merge restore wording in §7.3/§9.5/§11/§13 was replaced with replace-only v1 behavior; §5.6/§7.3 now require deletion confirmation and automatic pre-restore safety backup; §2.5/§5.4/§6.1/§6.3 use obligation-before-repayment same-day ordering; and the prior "practical maximum to be set" wording was replaced with fixed LKR limits. No previously approved D1–D18 ledger rule was changed.
 
 ---
 
