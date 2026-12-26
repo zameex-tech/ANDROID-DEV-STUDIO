@@ -915,4 +915,43 @@ The architecture is satisfied when:
 
 ---
 
+## 13. Owner-Confirmed Decisions for HAALA WALLET v1
+
+This section records the owner-confirmed resolutions for v1. The original unresolved-decisions table in §11 is preserved unchanged as the historical record of the questions; all decisions D1–D18 are resolved here using the approved defaults and the confirmed v1 constraints below.
+
+### 13.1 Confirmed v1 Constraints
+
+- **Default wallet currency:** `LKR`. `wallet_settings.default_currency_code` is seeded/configured to `LKR` for v1. The `INR` value in the illustrative §7.1 JSON snippet is only an example.
+- **Separate ledgers:** `TO_BE_RECEIVED` and `TO_BE_PAID` remain two separate gross ledgers. The same person may have both receivable and payable accounts; a person in one ledger is not excluded from the other.
+- **Overall balance:** `Overall balance = closing TO_BE_RECEIVED − closing TO_BE_PAID`. This is a derived display/reporting value per currency (v1 default: `LKR`) and does not replace or net the underlying ledgers. Cross-currency aggregation remains prohibited by §6.1.
+- **Transaction types:** Exactly four transaction types: `LEND`, `RECEIVE_REPAYMENT`, `BORROW`, `PAY_REPAYMENT`. No fifth type, reversal type, or settlement type is added in v1.
+- **Operation mode:** Offline-first, single-device operation for v1. There is no multi-device sync, cloud sync, or multi-user login in v1.
+
+### 13.2 Resolution of D1–D18
+
+All decisions below are **Resolved** for HAALA WALLET v1.
+
+| ID | Decision area | Owner-confirmed v1 resolution | Status |
+| --- | --- | --- | --- |
+| D1 | Overpayment / advance credit | Reject overpayment and unallocated repayments; no credit/advance balance is supported. Any future credit feature requires an explicit model and migration, never negative amounts. | Resolved |
+| D2 | Type naming and semantics | Fix the canonical codes `LEND`, `RECEIVE_REPAYMENT`, `BORROW`, `PAY_REPAYMENT`; "received" and "paid" are strictly repayments, not generic income/expense. UI labels may be localized without changing stored codes. | Resolved |
+| D3 | Netting / offsetting | Keep `TO_BE_RECEIVED` and `TO_BE_PAID` as separate gross ledgers with no database or settlement netting; allow the same person in both ledgers. Overall balance = closing `TO_BE_RECEIVED` minus closing `TO_BE_PAID` for display/reporting only (per currency; see §13.1). | Resolved |
+| D4 | Multi-currency / FX | No FX conversion in v1. Keep per-account currency isolation and default to a single-currency `LKR` wallet; never sum across currencies. FX requires an explicit rate model in a future design. | Resolved |
+| D5 | Default currency, scales, limits, rounding | Default wallet currency is `LKR` (ISO 4217; scale 2). Keep the supported scale catalog 0–4 per §3.2; reject silent rounding and extra fractional digits; document practical per-currency maximum transaction/aggregate limits with checked 64-bit overflow guards. | Resolved |
+| D6 | Backdating policy | Reject future dates by default (`allow_future_dated = 0`); allow any past date. Use date-level buckets with same-day eligibility and deterministic `(effective_date, recorded_at, id)` ordering; do not add `effective_time` in v1. | Resolved |
+| D7 | Editability of type, person, and account structure | `type`, `person_id`, and account structural fields (`person_id`, `kind`, `currency_code`) are immutable after creation. Changes require an audited delete-and-recreate; no in-place type conversion. | Resolved |
+| D8 | Delete, mutation, and retention | Soft delete with audit is the default. Allocated-obligation deletion is blocked unless a valid reallocation plan is supplied; people with history are archived/soft-deleted; restoring deleted transactions is not in v1; define audit retention before any purge. | Resolved |
+| D9 | Allocation UX | Allocations are always persisted explicitly. Default proposal is deterministic FIFO (oldest eligible obligation first by `(effective_date, recorded_at, id)`); the user may edit the split before saving; edits use the same allocation/reallocation contract and validation. | Resolved |
+| D10 | Reports and reproducibility | Default financial reports exclude deleted/voided rows; the default all-people summary includes only people with nonzero balances; audit/voided reports are explicit opt-in. Store an immutable `report_exports.model_json` snapshot for exported PDFs/exact reproduction; format report dates in the configured report locale/timezone and store timestamps in UTC. | Resolved |
+| D11 | Backup and restore | Logical JSON is the primary user-facing backup with `REPLACE_ALL` as the default restore mode; optional merge mode rejects conflicts. Include active rows, tombstones, audit, report metadata/snapshots, settings, and currencies; use app-managed encrypted export; no plaintext cloud auto backup. SQLite file snapshot remains internal/debug/device-transfer only. | Resolved |
+| D12 | Multi-device, sync, and IDs | Offline-first, single-device operation for v1: no multi-device sync or conflict resolution yet. Use app-generated collision-resistant IDs (UUIDv4, or ULID/UUIDv7 only if time-ordered IDs are accepted); preserve tombstones; design sync separately later. | Resolved |
+| D13 | Performance, scale, and derived balances | Transactions remain the source of truth with derived balances; benchmark realistic personal-finance scale for validation, export, and restore. Add a materialized balance/report cache only if measurements justify it and it is transactionally maintained and verified. | Resolved |
+| D14 | Authentication and audit actor | Single local profile/device actor; no login or multi-user authentication in v1. The audit `actor` records this local device/profile identifier; audit remains internal unless an audit report is requested. | Resolved |
+| D15 | Hard delete, data export, and erasure | No hard delete by default; hard delete only for empty people with no history. Any maintenance purge is explicit, warned, audited, and followed by backup rotation; logical backup supports user data export. | Resolved |
+| D16 | Triggers and views hardening | Repository/domain validation is authoritative; use Room/SQLite constraints for additional hardening where supported. Triggers/views are not required in v1 and are optional only if the team commits to recreating and testing them in every migration. | Resolved |
+| D17 | PDF templates and content | PDFs include clear as-of/from dates, person/account identification, currency/scale, four-type legend, repayment allocation detail, generated timestamp, and page numbers; no signature in v1. Each export is identified by its `report_exports.id`. | Resolved |
+| D18 | Reversal, refund, and settlement types | No hidden reversal/refund type and no fifth transaction type in v1; corrections use audited edit or soft delete with retained history. Future reversal or settlement/netting operations require an explicit domain and schema migration. | Resolved |
+
+---
+
 *End of document.*
