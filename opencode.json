@@ -1,0 +1,19 @@
+{
+  "mcp": {
+    "servers": {
+      "magicpath": {
+        "type": "remote",
+        "url": "https://api.magicpath.ai/mcp"
+      },
+      "stitch": {
+        "type": "remote",
+        "url": "https://stitch.googleapis.com/mcp",
+        "oauth": false,
+        "headers": {
+          "X-Goog-Api-Key": "{env:STITCH_API_KEY}"
+        }
+      }
+    }
+  },
+  "$schema": "https://opencode.ai/config.json"
+}
