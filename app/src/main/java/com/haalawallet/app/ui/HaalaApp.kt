@@ -71,7 +71,7 @@ fun HaalaApp(database: HaalaDatabase, service: LedgerService, clock: WalletClock
         }
     }
     if (addTransactionOpen) AddTransactionDialog(database, clock, service, transactionType, onType = { transactionType = it }, onDismiss = { addTransactionOpen = false })
-    selectedPersonId?.let { PersonDetailsDialog(database, it, onClose = { selectedPersonId = null }) }
+    selectedPersonId?.let { PersonDetailsDialog(database, service, clock, it, onClose = { selectedPersonId = null }) }
 }
 
 @Composable
@@ -159,7 +159,15 @@ private fun SettingsScreen(preferences: AppPreferences) {
         item { Card(Modifier.fillMaxWidth()) { Column(Modifier.padding(16.dp)) { Text("Appearance", fontWeight = FontWeight.Bold); listOf("light", "dark", "system").forEach { option -> Row(verticalAlignment = Alignment.CenterVertically) { RadioButton(selected = theme == option, onClick = { scope.launch { preferences.setTheme(option) } }); Text(option.replaceFirstChar { it.titlecase(Locale.ROOT) }) } } } } }
         item { Card(Modifier.fillMaxWidth()) { Row(Modifier.padding(16.dp), verticalAlignment = Alignment.CenterVertically) { Column(Modifier.weight(1f)) { Text("WhatsApp sharing", fontWeight = FontWeight.Bold); Text("Manual sharing only", style = MaterialTheme.typography.bodySmall) }; Switch(checked = whatsapp, onCheckedChange = { scope.launch { preferences.setWhatsappEnabled(it) } }) } } }
         item { Card(Modifier.fillMaxWidth()) { Column(Modifier.padding(16.dp)) { Text("Currency", fontWeight = FontWeight.Bold); Text("LKR (Sri Lankan Rupee)") } } }
-        item { Card(Modifier.fillMaxWidth()) { Column(Modifier.padding(16.dp)) { Text("Backup and restore", fontWeight = FontWeight.Bold); Text("Encrypted logical backup") } } }
+        item {
+            Card(Modifier.fillMaxWidth()) {
+                Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("Backup and restore", fontWeight = FontWeight.Bold)
+                    Text("AES-GCM encrypted logical backup")
+                    Text("Passphrase protection and replace-only restore are available in the backup utility.", style = MaterialTheme.typography.bodySmall)
+                }
+            }
+        }
     }
 }
 
@@ -172,18 +180,73 @@ private fun AddPersonDialog(onDismiss: () -> Unit, onSave: (String, String, Stri
 @Composable
 private fun AddTransactionDialog(database: HaalaDatabase, clock: WalletClock, service: LedgerService, initialType: TransactionType, onType: (TransactionType) -> Unit, onDismiss: () -> Unit) {
     val people by database.readDao().observeActivePeople().collectAsState(initial = emptyList())
-    var personId by remember { mutableStateOf<String?>(null) }; var amount by remember { mutableStateOf("") }; var note by remember { mutableStateOf("") }; var type by remember { mutableStateOf(initialType) }; var error by remember { mutableStateOf<String?>(null) }; val scope = rememberCoroutineScope()
-    AlertDialog(onDismissRequest = onDismiss, title = { Text("Add transaction") }, text = { Column(verticalArrangement = Arrangement.spacedBy(8.dp)) { people.forEach { person -> Row(verticalAlignment = Alignment.CenterVertically) { RadioButton(selected = personId == person.id, onClick = { personId = person.id }); Text(person.name) } }; Row { listOf(TransactionType.LEND, TransactionType.RECEIVE_REPAYMENT, TransactionType.BORROW, TransactionType.PAY_REPAYMENT).forEach { option -> TextButton(onClick = { type = option; onType(option) }) { Text(if (option == type) "• ${option.label}" else option.label) } } }; OutlinedTextField(amount, { amount = it }, label = { Text("Amount (Rs)") }, singleLine = true); OutlinedTextField(note, { note = it }, label = { Text("Note") }); error?.let { Text(it, color = MaterialTheme.colorScheme.error) } } }, confirmButton = { TextButton(onClick = {
-        val p = personId; if (p == null) { error = "Select a person"; return@TextButton }
-        scope.launch { runCatching { val minor = MoneyParser.parseMinorUnits(amount); service.recordTransaction(RecordTransactionCommand(p, type, minor, clock.todayEpochDay(), note, idempotencyKey = null, idempotencyHash = null, correlationId = clock.newId())); onDismiss() }.onFailure { error = it.message ?: "Could not save transaction" } }
-    }) { Text("Save") } }, dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } })
+    var personId by remember { mutableStateOf<String?>(null) }
+    var amount by remember { mutableStateOf("") }
+    var note by remember { mutableStateOf("") }
+    var effectiveDateText by remember { mutableStateOf(java.time.LocalDate.now().toString()) }
+    var type by remember { mutableStateOf(initialType) }
+    var error by remember { mutableStateOf<String?>(null) }
+    val scope = rememberCoroutineScope()
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Add transaction") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                people.forEach { person ->
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        RadioButton(selected = personId == person.id, onClick = { personId = person.id })
+                        Text(person.name)
+                    }
+                }
+                listOf(TransactionType.LEND, TransactionType.RECEIVE_REPAYMENT, TransactionType.BORROW, TransactionType.PAY_REPAYMENT).forEach { option ->
+                    TextButton(onClick = { type = option; onType(option) }) {
+                        Text(if (option == type) "• ${option.label}" else option.label)
+                    }
+                }
+                OutlinedTextField(amount, { amount = it }, label = { Text("Amount (Rs)") }, singleLine = true)
+                OutlinedTextField(effectiveDateText, { effectiveDateText = it }, label = { Text("Date (YYYY-MM-DD)") }, singleLine = true)
+                OutlinedTextField(note, { note = it }, label = { Text("Note") })
+                error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = {
+                val selectedPerson = personId
+                if (selectedPerson == null) {
+                    error = "Select a person"
+                    return@TextButton
+                }
+                scope.launch {
+                    runCatching {
+                        val minor = MoneyParser.parseMinorUnits(amount)
+                        val date = java.time.LocalDate.parse(effectiveDateText).toEpochDay()
+                        service.recordTransaction(
+                            RecordTransactionCommand(
+                                selectedPerson,
+                                type,
+                                minor,
+                                date,
+                                note,
+                                idempotencyKey = null,
+                                idempotencyHash = null,
+                                correlationId = clock.newId()
+                            )
+                        )
+                        onDismiss()
+                    }.onFailure { error = it.message ?: "Could not save transaction" }
+                }
+            }) { Text("Save") }
+        },
+        dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } }
+    )
 }
 
 @Composable
-private fun PersonDetailsDialog(database: HaalaDatabase, personId: String, onClose: () -> Unit) {
+private fun PersonDetailsDialog(database: HaalaDatabase, service: LedgerService, clock: WalletClock, personId: String, onClose: () -> Unit) {
     val person by produceState<PersonEntity?>(null, personId) { value = database.readDao().getPerson(personId) }
     val txs by produceState(initialValue = emptyList(), personId) { value = database.readDao().getAllActiveTransactions().filter { tx -> database.readDao().getAccount(tx.accountId)?.personId == personId } }
     var confirmArchive by remember(personId) { mutableStateOf(false) }
+    val scope = rememberCoroutineScope()
     AlertDialog(onDismissRequest = onClose, title = { Text(person.value?.name ?: "Person") }, text = {
         LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.heightIn(max = 420.dp)) {
             person.value?.let { p -> item { Text("Phone: ${p.phone ?: \"None\"}"); p.note?.let { Text("Note: $it") } } }
@@ -191,7 +254,29 @@ private fun PersonDetailsDialog(database: HaalaDatabase, personId: String, onClo
             items(txs) { tx -> Card(Modifier.fillMaxWidth()) { Column(Modifier.padding(12.dp)) { Text(tx.type.replace('_', ' ').lowercase().replaceFirstChar { it.titlecase(Locale.ROOT) }, fontWeight = FontWeight.Bold); Text(MoneyParser.formatMinorUnits(tx.amountMinor, currencyCode = "Rs")); Text(java.time.LocalDate.ofEpochDay(tx.effectiveDate).toString(), style = MaterialTheme.typography.bodySmall) } } }
         }
     }, confirmButton = { TextButton(onClick = onClose) { Text("Close") } }, dismissButton = { TextButton(onClick = { confirmArchive = true }) { Text("Archive") } })
-    if (confirmArchive) AlertDialog(onDismissRequest = { confirmArchive = false }, title = { Text("Archive person?") }, text = { Text("History will be preserved. The person will be hidden from new-entry pickers.") }, confirmButton = { TextButton(onClick = { confirmArchive = false }) { Text("Confirm") } }, dismissButton = { TextButton(onClick = { confirmArchive = false }) { Text("Cancel") } })
+    if (confirmArchive) {
+        AlertDialog(
+            onDismissRequest = { confirmArchive = false },
+            title = { Text("Archive person?") },
+            text = { Text("History will be preserved. The person will be hidden from new-entry pickers.") },
+            confirmButton = {
+                TextButton(onClick = {
+                    val current = person.value
+                    if (current != null) {
+                        scope.launch {
+                            service.archivePerson(com.haalawallet.app.data.ArchivePersonCommand(current.id, current.version, true, clock.newId()))
+                            confirmArchive = false
+                        }
+                    } else {
+                        confirmArchive = false
+                    }
+                }) { Text("Confirm") }
+            },
+            dismissButton = {
+                TextButton(onClick = { confirmArchive = false }) { Text("Cancel") }
+            }
+        )
+    }
 }
 
 private fun com.haalawallet.app.data.db.entity.AccountEntity.toInfo() = com.haalawallet.app.domain.ledger.AccountInfo(id, personId, com.haalawallet.app.domain.AccountKind.fromCode(kind), currencyCode, SUPPORTED_CURRENCY_SCALE, closedAt)
