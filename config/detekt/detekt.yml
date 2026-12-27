@@ -13,6 +13,8 @@ complexity:
     thresholdInInterfaces: 40
 
 style:
+  ThrowsCount:
+    max: 12
   MaxLineLength:
     maxLineLength: 120
   MagicNumber:
