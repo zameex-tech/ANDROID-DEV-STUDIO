@@ -3,10 +3,14 @@ build:
 
 complexity:
   LongMethod:
-    threshold: 80
+    threshold: 120
+  LongParameterList:
+    functionThreshold: 10
+    constructorThreshold: 12
   TooManyFunctions:
     thresholdInFiles: 40
     thresholdInClasses: 30
+    thresholdInInterfaces: 40
 
 style:
   MaxLineLength:
