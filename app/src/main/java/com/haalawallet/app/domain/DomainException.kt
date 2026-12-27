@@ -1,6 +1,6 @@
 package com.haalawallet.app.domain
 
-internal fun <T : DomainException> T.causedBy(cause: Throwable): T = apply { initCause(cause) }
+fun <T : DomainException> T.causedBy(cause: Throwable): T = apply { initCause(cause) }
 
 /**
  * Typed, non-destructive domain errors. Every failed command leaves the database unchanged.

@@ -56,13 +56,15 @@ data class AccountValidationResult(
 )
 
 object PersonNameNormalizer {
+    fun cleanDisplay(name: String): String = name.trim().replace(Regex("\\s+"), " ")
+
     fun normalize(name: String): String {
-        val trimmed = name.trim()
-        if (trimmed.isEmpty()) {
+        val cleaned = cleanDisplay(name)
+        if (cleaned.isEmpty()) {
             throw DomainException.Validation.InvalidInput("Person name must not be blank")
         }
-        val noDiacritics = java.text.Normalizer.normalize(trimmed, java.text.Normalizer.Form.NFD)
+        val noDiacritics = java.text.Normalizer.normalize(cleaned, java.text.Normalizer.Form.NFD)
             .replace(Regex("\\p{InCombiningDiacriticalMarks}+"), "")
-        return noDiacritics.lowercase(java.util.Locale.ROOT).replace(Regex("\\s+"), " ").trim()
+        return noDiacritics.lowercase(java.util.Locale.ROOT)
     }
 }

@@ -42,6 +42,15 @@ interface LedgerReadDao {
     )
     suspend fun searchPeople(query: String): List<PersonEntity>
 
+    @Query("SELECT COUNT(*) FROM accounts WHERE person_id = :personId")
+    suspend fun countAccountsForPerson(personId: String): Int
+
+    @Query(
+        "SELECT COUNT(*) FROM transactions t " +
+            "INNER JOIN accounts a ON a.id = t.account_id WHERE a.person_id = :personId"
+    )
+    suspend fun countTransactionsForPerson(personId: String): Int
+
     @Query("SELECT * FROM accounts WHERE id = :id")
     suspend fun getAccount(id: String): AccountEntity?
 
@@ -77,6 +86,18 @@ interface LedgerReadDao {
             "ORDER BY effective_date, recorded_at, id"
     )
     fun observeActiveTransactions(accountId: String): Flow<List<TransactionEntity>>
+
+    @Query("SELECT * FROM transactions WHERE account_id = :accountId AND deleted_at IS NULL " +
+            "AND effective_date < :fromDate ORDER BY effective_date, recorded_at, id")
+    suspend fun getTransactionsBeforeDate(accountId: String, fromDate: Long): List<TransactionEntity>
+
+    @Query("SELECT * FROM transactions WHERE account_id = :accountId AND deleted_at IS NULL " +
+            "AND effective_date >= :fromDate AND effective_date <= :toDate " +
+            "ORDER BY effective_date, recorded_at, id")
+    suspend fun getTransactionsInDateRange(accountId: String, fromDate: Long, toDate: Long): List<TransactionEntity>
+
+    @Query("SELECT * FROM accounts WHERE person_id = :personId AND kind = :kind AND currency_code = 'LKR'")
+    suspend fun getPersonAccount(personId: String, kind: String): AccountEntity?
 
     @Query("SELECT * FROM repayment_allocations ORDER BY repayment_id, obligation_id")
     suspend fun getAllAllocations(): List<RepaymentAllocationEntity>
